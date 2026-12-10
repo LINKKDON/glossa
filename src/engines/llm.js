@@ -8,10 +8,11 @@ ENGINES[AI_ENGINE] = defineEngine({
     async translateBatch(texts) {
         const cfg = aiCfg();
         if (!cfg.base || !cfg.model) throw new TranslateError('LLM 翻译未配置：请在控制面板「全局设置 → LLM 翻译」填写接口地址并选择模型', { fatal: true });
-        const sys = { role: 'system', content: AI_PROMPT };
-        const one = t => aiCall(cfg, [sys, { role: 'user', content: t }]);
+        const one = t => aiCall(cfg, [{ role: 'system', content: AI_PROMPT }, { role: 'user', content: t }], { chars: t.length }).then(r => r.text);
         if (texts.length === 1) return [await one(texts[0])];
-        const list = parseAiList(await aiCall(cfg, [sys, { role: 'user', content: aiBatchPrompt(texts) }]), texts.length);
+        const input = JSON.stringify(texts);
+        const batch = await aiCall(cfg, [{ role: 'system', content: AI_BATCH_PROMPT }, { role: 'user', content: input }], { chars: input.length, items: texts.length });
+        const list = parseAiList(batch.text, texts.length);
         if (list) return list;
         console.warn('[Glossa] LLM 没有按格式返回批量结果，改为逐条翻译');
         // 逐条翻译(每批最多 2 条同时): 单条因内容被拒(400 等)只让这一条报错; 限流、配置、网络与 5xx 错误抛给上层退避/重试(整批重发)

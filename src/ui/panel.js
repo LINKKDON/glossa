@@ -69,6 +69,7 @@ function initPanel() {
         menu.addEventListener('mousedown', e => e.preventDefault()); // 点列表任何位置(含空白处、滚动条)输入框都不失焦
         const combo = h('div', { className: 'combo' }, model, menu);
         const effort = h('select', {}, AI_EFFORTS.map(([v, label]) => h('option', { value: v, textContent: label })));
+        const style = h('select', {}, AI_STYLES.map(([v, label]) => h('option', { value: v, textContent: label })));
         const effortSub = h('div', { className: 'sub' });
         const warn = h('div', { className: 'hint' });
         // 本机/内网: localhost、单标签主机名、.local、IPv4 私有网段、IPv6 回环/ULA/链路本地
@@ -142,13 +143,9 @@ function initPanel() {
             const c = aiCfg();
             const caps = c.model ? aiCaps(c.model) : {};
             effort.value = c.effort;
-            effort.disabled = caps.effort === false;
-            const label = (AI_EFFORTS.find(([v]) => v === c.effort) || [])[1];
-            effortSub.textContent = !c.model ? ''
-                : caps.effort === false ? '该模型不支持调节思考程度，不会发送此参数'
-                : (caps.rejected || []).includes(c.effort) ? `接口不接受「${label}」这一档，实际不会发送，可换一档`
-                : caps.effort === true ? (caps.src === 'meta' ? '模型列表标明支持调节思考程度' : '已检测：接口接受思考程度参数')
-                : '尚未检测（选择模型后会自动检测）';
+            style.value = c.style;
+            effort.disabled = caps.src === 'meta' && caps.effort === false;
+            effortSub.textContent = aiThinkInfo(c);
         };
         const fetchModels = async (quiet = false) => {
             if (busy) { qFetch = true; return; }
@@ -177,7 +174,8 @@ function initPanel() {
                 const r = await aiProbe(c);
                 if (aiCfg().model !== c.model || aiCfg().base !== c.base) return; // 测试期间换了模型或地址: 丢弃旧结果
                 fillEffort();
-                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · 测试译文：${r.text.slice(0, 30)}`);
+                const thinking = r.think ? `模型仍在思考（${r.think}）` : '未思考';
+                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · ${thinking}${r.sent ? ' · 已发送 ' + r.sent : ''} · 测试译文：${r.text.slice(0, 30)}`, !!(r.think && (c.effort === 'none' || c.effort === 'minimal')));
             } catch (err) {
                 setSt('测试失败：' + errText(err), true);
             } finally { done(); }
@@ -229,14 +227,20 @@ function initPanel() {
             fillEffort();
             applied();
         });
+        style.addEventListener('change', () => {
+            Store.put('ai_style', style.value);
+            fillEffort();
+            applied();
+        });
         fillModels();
         fillEffort();
         updWarn();
-        if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama 等');
+        if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama，以及 new-api 等网关');
         return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'LLM 翻译' }),
             field('接口地址', base),
             field('API Key', key), warn,
             field('模型', h('div', { className: 'line' }, combo, fetchBtn)),
+            field('思考参数写法', style),
             field('思考程度', h('div', {}, effort, effortSub)),
             h('div', { className: 'line ai-foot' }, st, testBtn));
     };
