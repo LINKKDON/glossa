@@ -1,0 +1,25 @@
+{
+  "name": "glossa",
+  "private": true,
+  "description": "Glossa 用户脚本的源码与构建脚本(发布文件: dist/glossa.user.js)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LINKKDON/glossa.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "check": "node scripts/build.js --check",
+    "lint": "eslint .",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "devDependencies": {
+    "@eslint/js": "^9.39.4",
+    "eslint": "^9.39.4",
+    "globals": "^17.15.0"
+  }
+}

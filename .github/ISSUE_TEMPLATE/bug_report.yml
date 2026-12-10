@@ -1,0 +1,66 @@
+name: 问题反馈
+description: 译文不出现、重复翻译、排版错乱、引擎报错等问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先确认：已更新到最新版 Glossa，并且没有同时开着其他会翻译网页正文的脚本或扩展（同时开启会重复翻译）。
+        **请不要在截图、日志里贴出 LLM 的 API Key。**
+  - type: input
+    id: version
+    attributes:
+      label: Glossa 版本
+      description: 在 Tampermonkey 管理面板里可以看到
+      placeholder: 例如 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: 出问题的页面地址
+      placeholder: https://
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: 使用的翻译引擎
+      options:
+        - Bing
+        - Google
+        - Youdao
+        - Caiyun
+        - LLM
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 浏览器与脚本管理器
+      placeholder: 例如 Chrome 131 + Tampermonkey 5.3
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 哪里没有翻译 / 翻译错了 / 显示乱了？期望是什么样？可以直接粘贴截图。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 …
+        2. 滚动到 …
+        3. 看到 …
+  - type: textarea
+    id: logs
+    attributes:
+      label: 控制台日志（可选）
+      description: 按 F12 打开控制台，复制以 [Glossa] 开头的内容。
+      render: text

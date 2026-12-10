@@ -1,0 +1,33 @@
+name: 网站 / 翻译位置请求
+description: 希望支持新网站，或已支持的网站上某处内容没有翻译
+title: "[Site] "
+labels: ["site-rule"]
+body:
+  - type: input
+    id: site
+    attributes:
+      label: 网站
+      placeholder: 例如 https://www.example.com
+    validations:
+      required: true
+  - type: textarea
+    id: pages
+    attributes:
+      label: 示例页面地址
+      description: 给出一两个能看到要翻译内容的页面，方便定位。
+    validations:
+      required: true
+  - type: textarea
+    id: content
+    attributes:
+      label: 需要翻译的内容
+      description: 例如帖子标题、正文、评论、列表标题、聊天。最好附一张标出位置的截图。
+    validations:
+      required: true
+  - type: checkboxes
+    id: login
+    attributes:
+      label: 访问条件
+      options:
+        - label: 需要登录才能看到这些内容
+        - label: 需要代理才能访问
