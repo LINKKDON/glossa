@@ -6,6 +6,6 @@
 const opt = (id, name, selector, extra) => ({ id, name, selector, textGetter: baseTextGetter, textSetter: baseTextSetter, ...extra });
 // 标题: 译文紧跟原文, 不做替换(多为链接, 替换后点击无法跳转), 受「翻译标题」开关控制
 const TITLE = { compact: true, noReplace: true, title: true };
-// 列表/侧栏里的标题: 专门的读取与插入方式, 不显示「翻译中」动画; place(元素, 译文) 决定译文插在哪
+// 列表/侧栏里的标题: 专门的读取与插入方式; place(元素, 译文) 决定译文插在哪, 「翻译中」动画也放在同一位置(标题下方)
 const listTitleOpt = (id, name, selector, place) => opt(id, name, selector, { textGetter: listTitleText, textSetter: listTitleSetter(place), pendingPlace: place, noReplace: true, title: true });
 
