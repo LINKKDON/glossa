@@ -58,6 +58,10 @@ assert.strictEqual(x.detectLang('이것은 테스트입니다'), 'ko');
 assert.strictEqual(x.detectLang('12345 !!!'), 'none');
 
 const rule = x.GetActiveRule();
+
+// Nexus Mods 模组列表卡片的简介: 与列表标题一样走复用检测, 但不受「翻译标题」开关控制
+const nexusOpt = x.rules.find(r => r.id === 'nexus-mods').options.find(o => o.id === 'list-summary');
+assert.ok(nexusOpt && nexusOpt.selector.cleanup && nexusOpt.noReplace && !nexusOpt.title, 'Nexus 列表简介');
 assert.strictEqual(rule.name, 'steam商店评测');
 const opt = rule.options.find(o => o.name === '关于此游戏');
 assert.ok(opt && !opt.noPending); // 按段落翻译, 每段都有「翻译中」动画

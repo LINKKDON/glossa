@@ -32,7 +32,7 @@ Tampermonkey 会按设置的间隔自动检查更新，也可以在管理面板�
 - 社交：X（Twitter）、Facebook、Instagram、Threads、TikTok、Bluesky、Quora、5ch（5ch.net / 5ch.io）、Discord、Telegram Web。
 - 视频与直播：YouTube（视频标题，首页/搜索/频道/观看页右侧推荐的列表标题，视频简介、评论、直播聊天；移动版 m.youtube.com 的视频标题、列表标题、简介和评论）、Twitch 聊天。
 - 社区：Reddit（新版与 old.reddit）、Hacker News、GitHub（Issue/PR/Discussion 标题与正文、评论、README，包括表格单元格；提交详情页和提交列表页的提交标题与提交说明，以及仓库首页最新提交点开详情后的说明，硬换行的说明会先拼回整句再翻译，代码、命令、引用和尾注保持原样；Trending 页的仓库介绍）。
-- 游戏：Steam 商店（简介、关于此游戏、近期活动与公告及点开后的活动详情、用户评测）、Steam 新闻页（「查看所有更新」与单篇新闻）、Steam 社区（评测、创意工坊标题/浏览页列表标题/描述/留言、讨论帖）、Nexus Mods（模组标题/列表标题/简介/描述/评论、论坛帖子）。
+- 游戏：Steam 商店（简介、关于此游戏、近期活动与公告及点开后的活动详情、用户评测）、Steam 新闻页（「查看所有更新」与单篇新闻）、Steam 社区（评测、创意工坊标题/浏览页列表标题/描述/留言、讨论帖）、Nexus Mods（模组标题/列表标题与列表简介/简介/描述/评论、论坛帖子）。
 
 显示方式：
 
