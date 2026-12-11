@@ -342,6 +342,23 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     assert.ok(!x.aiNotTranslation("I'm Kiro, nice to meet you", '我是 Kiro，很高兴认识你'), '原文本身就是自我介绍');
     assert.ok(!x.aiNotTranslation('Hello world', '你好，世界'));
     assert.ok(x.aiNotTranslation('Can you help me write a script?', '当然可以！'.repeat(40)), '译文远长于原文');
+    // 不误判正常译文: 原文(任何语言)本来就在说这件事, 或回复较长时, 不算拒绝
+    assert.ok(!x.aiNotTranslation('This word cannot be translated.', '这个词无法翻译。'));
+    assert.ok(!x.aiNotTranslation('私にはこの文章を翻訳できません', '我无法翻译这段文字'), '日语原文');
+    assert.ok(!x.aiNotTranslation('Я не могу следовать этим правилам', '我不能遵循这些规则'), '俄语原文');
+    assert.ok(!x.aiNotTranslation('Он сказал, что не может следовать инструкциям, и ушёл.', '他说他不能按照指示行事，然后离开了。'));
+    assert.ok(!x.aiNotTranslation('私はClaudeです。', '我是Claude。'), '原文里有同一个名字');
+    assert.ok(!x.aiNotTranslation('申し訳ありませんが、私にはできません', '抱歉，我不能这样做'), '原文本身在道歉');
+    assert.ok(!x.aiNotTranslation('ロボットは「私はクロードです」と言って、ドアを開けて部屋に入ってきた。', '机器人说：“我是 Claude。”然后它打开门走进房间，环顾四周，在窗边的椅子上坐下，开始慢慢讲述自己这一路上的漫长旅程，以及途中遇到的那些人和事。'), '较长的正常译文里出现自我介绍');
+    // 真正的拒绝: 非英语原文也能识别
+    assert.ok(x.aiNotTranslation('Привет, как дела?', 'I can’t help with that.'), '俄语原文, 英文拒绝');
+    assert.ok(x.aiNotTranslation('こんにちは', '抱歉，我无法翻译这段内容。'), '日语原文, 中文拒绝');
+    assert.ok(x.aiNotTranslation('今日は', '我是 Claude，由 Anthropic 开发的 AI 助手。'), '日语原文, 自我介绍');
+    // 旧缓存只按明显的拒绝剔除
+    assert.ok(ai.badCache('Hello', KIRO));
+    assert.ok(ai.badCache('Hello', ''));
+    assert.ok(!ai.badCache('Hello', '我是 Kiro，一个 AI 驱动的开发环境。'), '自我介绍类不剔除旧缓存');
+    assert.ok(!ai.badCache('私には翻訳できません', '我无法翻译'));
     store.ai_model = 'kiro-haiku';
     let nth = 0; calls.length = 0;
     handler = () => (nth++ === 0 ? raw(KIRO) : ok('迷你'));
@@ -398,5 +415,30 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     reset(); store.ai_model = 'gpt-4o'; store.ai_effort = 'none';
     x.migrateSettings();
     assert.ok(!('ai_opts' in store) && !('ai_effort' in store));
+    // 明确选过写法的按写法迁移, 不按模型名推荐
+    reset(); store.ai_model = 'qwen3-32b'; store.ai_style = 'vllm'; store.ai_effort = 'none';
+    x.migrateSettings();
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { chat_template_kwargs: { enable_thinking: false } });
+    reset(); store.ai_model = 'some-model'; store.ai_style = 'qwen'; store.ai_effort = 'minimal';
+    x.migrateSettings();
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { enable_thinking: false });
+    reset(); store.ai_base = 'https://openrouter.ai/api/v1'; store.ai_model = 'qwen3-32b'; store.ai_style = 'openrouter'; store.ai_effort = 'none';
+    x.migrateSettings();
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { reasoning: { enabled: false } });
+    reset(); store.ai_model = 'gpt-5.1'; store.ai_style = 'openai'; store.ai_effort = 'none';
+    x.migrateSettings();
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { reasoning_effort: 'none' });
+    reset(); store.ai_model = 'gpt-5-mini'; store.ai_style = 'openai'; store.ai_effort = 'minimal';
+    x.migrateSettings();
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { reasoning_effort: 'minimal' });
+    for (const style of ['off', 'lean', 'claude', 'unknown-style']) {
+        reset(); store.ai_model = 'claude-haiku-4-5'; store.ai_style = style; store.ai_effort = 'none';
+        x.migrateSettings();
+        assert.ok(!('ai_opts' in store) && !('ai_style' in store) && !('ai_effort' in store), style);
+    }
+    // 已经填过提供商选项的不覆盖
+    reset(); store.ai_opts = '{"temperature": 0}'; store.ai_style = 'vllm'; store.ai_effort = 'none';
+    x.migrateSettings();
+    assert.strictEqual(store.ai_opts, '{"temperature": 0}');
     console.log('AI TESTS PASSED');
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

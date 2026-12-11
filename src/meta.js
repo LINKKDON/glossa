@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Glossa
 // @namespace    https://github.com/LINKKDON/glossa
-// @version      1.3.0
+// @version      1.3.1
 // @description  逐段翻译社交网站、社区和游戏站上的外文内容，淡色译文紧跟在原文下方；直接请求翻译服务，不经过中间服务器，也可接入自己的大语言模型（OpenAI 兼容接口）。
 // @author       LINKKDON
 // @license      MIT

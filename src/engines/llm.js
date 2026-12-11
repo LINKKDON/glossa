@@ -5,7 +5,8 @@ ENGINES[AI_ENGINE] = defineEngine({
     maxChars: 2000, batchSize: 4, batchChars: 1200, concurrency: 6, // 并发遇到限流会自动减半, 见 Translator.throttle
     ready() { const c = aiCfg(); return !!(c.base && c.model); },
     cacheTag() { return aiCfg().model; }, // 换模型后不沿用旧模型的缓存译文
-    badCache: (text, value) => aiNotTranslation(text, value), // 旧版本可能把拒绝翻译的回复存成了译文
+    // 旧版本可能把拒绝翻译的回复存成了译文; 只按明显的拒绝剔除, 免得误判的正常译文每次都重新付费请求
+    badCache: (text, value) => !String(value || '').trim() || aiRefused(text, value, true),
     async translateBatch(texts) {
         const cfg = aiCfg();
         if (!cfg.base || !cfg.model) throw new TranslateError('LLM 翻译未配置：请在控制面板「全局设置 → LLM 翻译」填写接口地址并选择模型', { fatal: true });

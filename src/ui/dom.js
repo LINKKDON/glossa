@@ -21,7 +21,8 @@ const PANEL_CSS = `
  width:min(400px,94vw);max-height:86vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.28);overflow:hidden}
 @media (prefers-color-scheme:dark){.card{--bg:#1f2329;--fg:#e6e6e6;--muted:#9aa4af;--line:#353b43;--soft:#2a2f36;--accent:#5b9bff;--warn:#fb923c;color-scheme:dark}}
 .head{display:flex;align-items:center;gap:8px;padding:14px 16px 10px}
-.title{font-size:16px;font-weight:600}
+.title{font-size:16px;font-weight:600;color:inherit;text-decoration:none}
+a.title:hover{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
 .ver{font-size:12px;color:var(--muted)}
 .toast{margin-left:auto;font-size:12px;color:var(--ok);opacity:0;transition:opacity .2s}
 .toast.on{opacity:1}

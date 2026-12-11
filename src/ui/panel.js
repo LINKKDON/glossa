@@ -386,7 +386,7 @@ function initPanel() {
     const close = () => { mask.style.display = 'none'; };
     const card = h('div', { className: 'card' },
         h('div', { className: 'head' },
-            h('span', { className: 'title', textContent: 'Glossa' }),
+            h('a', { className: 'title', textContent: 'Glossa', href: 'https://github.com/LINKKDON/glossa', target: '_blank', rel: 'noopener noreferrer', title: '在 GitHub 上查看 Glossa（新标签页打开）' }),
             version ? h('span', { className: 'ver', textContent: 'v' + version }) : null,
             toast,
             h('button', { type: 'button', className: 'x', textContent: '×', title: '关闭', onclick: close })),

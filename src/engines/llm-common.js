@@ -130,13 +130,20 @@ function aiOptsInfo(cfg) {
     if (AI_FORCED_THINK.test(cfg.model || '')) s += '。注意：这是推理专用模型，思考关不掉，追求速度可换非思考版本（如 deepseek-chat）';
     return s;
 }
-// 1.2 及之前的「思考程度/思考参数写法」: 选了关闭思考时换成推荐的模板, 然后删掉旧设置
+// 1.2 的「思考参数写法」里明确选过的写法对应的模板; 不发送(off)、精简(lean)、Anthropic 官方(claude)不需要额外参数
+const AI_STYLE_TPL = { vllm: 'vllm', qwen: 'qwen', thinking: 'thinking', openrouter: 'openrouter' };
+// 1.2 及之前的「思考程度/思考参数写法」: 选了关闭思考时换成对应的选项, 然后删掉旧设置
+// 明确选过写法的按写法换, 只有「自动判断」才按接口地址和模型名推荐
 function aiMigrate() {
     if (!Store.has('ai_effort') && !Store.has('ai_style')) return;
     const effort = Store.get('ai_effort', '');
+    const style = String(Store.get('ai_style', '') || 'auto');
     if (!Store.has('ai_opts') && (effort === 'none' || effort === 'minimal')) {
-        const t = AI_TEMPLATES.find(x => x.id === aiSuggest(aiBase(Store.get('ai_base', '')), Store.get('ai_model', '')));
-        if (t) Store.set('ai_opts', aiFmtOpts(t.opts));
+        const tpl = id => (AI_TEMPLATES.find(x => x.id === id) || {}).opts || null;
+        const opts = style === 'auto' ? tpl(aiSuggest(aiBase(Store.get('ai_base', '')), Store.get('ai_model', '')))
+            : style === 'openai' ? { reasoning_effort: effort }
+                : Object.prototype.hasOwnProperty.call(AI_STYLE_TPL, style) ? tpl(AI_STYLE_TPL[style]) : null;
+        if (opts) Store.set('ai_opts', aiFmtOpts(opts));
     }
     Store.del('ai_effort');
     Store.del('ai_style');
@@ -210,12 +217,44 @@ function parseAiList(text, n) {
         return Array.isArray(v) && v.length === n && v.every(x => typeof x === 'string') ? v : null;
     } catch (e) { return null; }
 }
-// 模型答非所问: 自我介绍、拒绝翻译、把原文当成提问来回答(经 Kiro 等代理转发时常见, 代理会加上自己的身份提示词); 原文本身含这些话时不算
-const AI_REFUSAL = /\b(I['’]?m|I am) (Kiro|Claude|ChatGPT|an AI|a (large )?language model|an? (AI )?(assistant|development environment))|\bnot a translat(ion|or)\b|\bI (can(no|['’])?t|won['’]?t|am unable to) (help|assist|follow|translate|discuss|do that|adopt|comply)|\bas an AI\b|\bI appreciate (the|you|your)\b|我是\s*(Kiro|Claude|ChatGPT|一个\s*AI|AI|人工智能)|作为(一个)?\s*AI|我不是(一个)?翻译|(无法|不能)(为你|帮你)?(翻译|遵循|按照)/i;
+// 模型答非所问: 自我介绍、拒绝翻译、把原文当成提问来回答(经 Kiro 等代理转发时常见, 代理会加上自己的身份提示词)
+// 每条规则带一个「原文提示」: 原文里本来就在说这件事(任何语言)时不算, 免得把正常译文当成拒绝; 没写时用规则本身检查原文
+const AI_HINT = {
+    translate: /translat|follow|翻[訳译譯]|従|перев|следов|번역|따르|tradu|[üu]bersetz/i,
+    ai: /\bAI\b|人工[知智]能|ИИ|인공지능|language model|assistant|アシスタント|助手|ассистент/i,
+    sorry: /sorry|apolog|申し訳|すみません|ごめん|抱歉|对不起|對不起|извин|простит|죄송|lo siento|d[ée]sol[ée]|entschuldig/i,
+};
+// 明显的拒绝: 正常译文里几乎不会出现, 不论长短都算; 旧缓存也只按这些剔除
+const AI_REFUSAL_HARD = [
+    [/\bnot an? translat(?:ion|or)\b/i],
+    [/\bas an AI\b/i],
+    [/\bI (?:can(?:no|['’])?t|won['’]?t|am unable to) (?:help|assist|translate|comply)(?: you)? with (?:that|this|your)\b/i],
+    [/我不是(?:一个)?翻译(?:引擎|工具|器|模型)/, AI_HINT.translate],
+];
+// 自我介绍、婉拒: 正常译文里也可能出现(如「我无法翻译这个词」), 只在回复很短时才算
+const AI_REFUSAL_SHORT = [
+    [/(?:\b(?:I['’]?m|I am)\s+|我是\s*)(Kiro|Claude|ChatGPT|Gemini|Copilot)\b/i, 'name'], // 原文里出现同一个名字时不算
+    [/\b(?:I['’]?m|I am) (?:an AI|a (?:large )?language model|an? (?:AI )?(?:assistant|development environment))\b|我是\s*(?:一个\s*)?(?:AI|人工智能)|作为(?:一个)?\s*(?:AI|人工智能)/i, AI_HINT.ai],
+    [/我(?:无法|不能)(?:为你|帮你)?(?:翻译|遵循)/, AI_HINT.translate],
+    [/抱歉[，,]?\s*我(?:无法|不能)/, AI_HINT.sorry],
+    [/\bI appreciate (?:the|your) (?:message|request|question)\b/i],
+];
+const AI_SHORT_REPLY = 60;
+// 回复是不是拒绝或自我介绍; hardOnly 时只认明显的拒绝
+function aiRefused(src, out, hardOnly = false) {
+    const s = String(src || ''), o = String(out || '').trim();
+    const hit = ([re, hint]) => {
+        const m = re.exec(o);
+        if (!m) return false;
+        if (hint === 'name') return !s.toLowerCase().includes(m[1].toLowerCase());
+        return !(hint || re).test(s);
+    };
+    return AI_REFUSAL_HARD.some(hit) || (!hardOnly && o.length <= AI_SHORT_REPLY && AI_REFUSAL_SHORT.some(hit));
+}
 function aiNotTranslation(src, out) {
     const s = String(src || ''), o = String(out || '').trim();
     if (!o) return true;
-    if (AI_REFUSAL.test(o) && !AI_REFUSAL.test(s)) return true;
+    if (aiRefused(s, o)) return true;
     return s.trim().length >= 20 && o.length > s.length * 3 + 80; // 译文远长于原文: 多半是在回答问题
 }
 // 获取模型列表(GET /models); OpenRouter 等会列出模型支持的参数, 顺便记下能否思考
