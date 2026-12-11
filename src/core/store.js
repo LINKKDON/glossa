@@ -37,9 +37,11 @@ const Store = {
 
 // 设置迁移: settings_schema 记录已完成的版本, 每个版本只执行一次; 中途出错时不记录版本, 下次启动重试
 // 以后修改键名时提高 SETTINGS_SCHEMA, 并在这里按版本加一步: 只把旧键的值复制到还没有值的新键(不覆盖、不丢失), 重复执行没有副作用
-const SETTINGS_SCHEMA = 1;
+const SETTINGS_SCHEMA = 2;
 function migrateSettings() {
-    if ((Number(Store.get('settings_schema', 0)) || 0) >= SETTINGS_SCHEMA) return false;
+    const from = Number(Store.get('settings_schema', 0)) || 0;
+    if (from >= SETTINGS_SCHEMA) return false;
+    if (from < 2) aiMigrate(); // 1.3.0: LLM 的「思考程度/思考参数写法」改为「提供商选项」
     Store.set('settings_schema', SETTINGS_SCHEMA);
     return true;
 }

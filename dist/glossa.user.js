@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Glossa
 // @namespace    https://github.com/LINKKDON/glossa
-// @version      1.2.0
+// @version      1.3.0
 // @description  逐段翻译社交网站、社区和游戏站上的外文内容，淡色译文紧跟在原文下方；直接请求翻译服务，不经过中间服务器，也可接入自己的大语言模型（OpenAI 兼容接口）。
 // @author       LINKKDON
 // @license      MIT
@@ -111,9 +111,11 @@ const Store = {
 
 // 设置迁移: settings_schema 记录已完成的版本, 每个版本只执行一次; 中途出错时不记录版本, 下次启动重试
 // 以后修改键名时提高 SETTINGS_SCHEMA, 并在这里按版本加一步: 只把旧键的值复制到还没有值的新键(不覆盖、不丢失), 重复执行没有副作用
-const SETTINGS_SCHEMA = 1;
+const SETTINGS_SCHEMA = 2;
 function migrateSettings() {
-    if ((Number(Store.get('settings_schema', 0)) || 0) >= SETTINGS_SCHEMA) return false;
+    const from = Number(Store.get('settings_schema', 0)) || 0;
+    if (from >= SETTINGS_SCHEMA) return false;
+    if (from < 2) aiMigrate(); // 1.3.0: LLM 的「思考程度/思考参数写法」改为「提供商选项」
     Store.set('settings_schema', SETTINGS_SCHEMA);
     return true;
 }
@@ -392,23 +394,22 @@ function formBody(obj) { return new URLSearchParams(obj).toString(); }
 
 /* ---------- LLM 翻译(OpenAI 兼容的 Chat Completions 接口) ---------- */
 const AI_ENGINE = 'AI翻译';
-// 思考程度: 「默认」不发送思考参数, 由模型自己决定; 翻译用不着深度推理, 推荐「关闭思考」, 最快也最省
-const AI_EFFORTS = [['', '默认（不指定）'], ['none', '关闭思考（推荐）'], ['minimal', '最少'], ['low', '低'], ['medium', '中'], ['high', '高']];
-// 思考参数写法: 各家接口控制思考的字段不一样, 「自动判断」按接口地址和模型名选择
-const AI_STYLES = [
-    ['auto', '自动判断'],
-    ['openai', 'reasoning_effort（OpenAI、Gemini 等）'],
-    ['lean', '默认不思考的模型（经网关的 DeepSeek、Claude 等）'],
-    ['openrouter', 'reasoning（OpenRouter）'],
-    ['thinking', 'thinking.type（智谱 GLM、火山方舟豆包等）'],
-    ['qwen', 'enable_thinking（阿里百炼 Qwen3）'],
-    ['vllm', 'chat_template_kwargs（vLLM、SGLang 自建）'],
-    ['claude', 'thinking.budget_tokens（Anthropic 官方接口）'],
-    ['off', '从不发送思考参数'],
+// 提供商选项: 用户填写的 JSON, 原样合并进请求体(思考开关、温度等)。各家写法不一样, 面板里给出常用模板;
+// 翻译用不着深度推理, 模板都是关闭思考, 最快也最省
+const AI_TEMPLATES = [
+    { id: 'openai', name: 'OpenAI', opts: { reasoning_effort: 'minimal' } },
+    { id: 'gemini', name: 'Gemini', opts: { reasoning_effort: 'none' } },
+    { id: 'thinking', name: 'Claude / DeepSeek / GLM / 豆包', opts: { thinking: { type: 'disabled' } } },
+    { id: 'qwen', name: 'Qwen3', opts: { enable_thinking: false } },
+    { id: 'openrouter', name: 'OpenRouter', opts: { reasoning: { enabled: false } } },
+    { id: 'vllm', name: 'vLLM / SGLang', opts: { chat_template_kwargs: { enable_thinking: false } } },
 ];
+const AI_RESERVED = ['model', 'messages', 'stream']; // 由脚本控制, 选项里不能改
 // 推理专用版本: 思考关不掉, 只能换模型
 const AI_FORCED_THINK = /reasoner|(^|[-_/:])r1([-_:.]|$)|thinking|qwq/i;
-const AI_BUDGET = { minimal: 1024, low: 1024, medium: 4096, high: 16384 };
+// 默认不思考的模型(DeepSeek V3、Claude、GPT-4 系列等): 选项里没写思考字段时也按不思考处理
+const AI_LEAN_MODEL = /deepseek-(chat|v3)|claude|haiku|sonnet|opus|gpt-4|gpt-3\.5/i;
+const AI_JSON_FAILS = 2; // 同一模型连续这么多次没按 JSON 格式返回(不算拒绝翻译), 以后改为逐条直接发原文
 // 模型列表里明显不是对话模型的(向量、语音、绘图等)不显示
 const AI_NON_CHAT = /embed|whisper|tts|dall-?e|moderation|transcri|rerank|realtime|speech|sora|audio|imagen|gpt-image/i;
 const AI_PROMPT = '你是专业的翻译引擎。把用户发来的内容翻译成简体中文。只输出译文，不要解释，不要加引号或前缀；保留原文的换行、URL、@用户名、#话题、代码、表情符号和数字；没有通用中文译名的专有名词（人名、游戏名、模组名、品牌）保留原文；原文已经是中文时原样输出。';
@@ -425,18 +426,28 @@ function aiBase(raw) {
         return u.pathname === '/' || u.pathname === '' ? u.origin + '/v1' : u.origin + u.pathname.replace(/\/+$/, '');
     } catch (e) { return ''; }
 }
+// 解析提供商选项: 空白返回 { opts: null }; 不是 JSON 对象或包含保留字段时返回 { error }
+function aiParseOpts(text) {
+    const s = String(text || '').trim();
+    if (!s) return { opts: null };
+    let v;
+    try { v = JSON.parse(s); } catch (e) { return { error: 'JSON 格式有误：' + e.message }; }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return { error: '需要是 JSON 对象，如 {"thinking": {"type": "disabled"}}' };
+    const bad = AI_RESERVED.filter(k => k in v);
+    if (bad.length) return { error: `不能设置 ${bad.join('、')}，这些由脚本控制` };
+    return { opts: Object.keys(v).length ? v : null };
+}
+const aiFmtOpts = o => JSON.stringify(o, null, 2);
 function aiCfg() {
-    const effort = String(Store.get('ai_effort', '') || '');
-    const style = String(Store.get('ai_style', 'auto') || 'auto');
     return {
         base: aiBase(Store.get('ai_base', '')),
         key: String(Store.get('apikey:ai', '') || '').trim(),
         model: String(Store.get('ai_model', '') || '').trim(),
-        effort: AI_EFFORTS.some(([v]) => v === effort) ? effort : '',
-        style: AI_STYLES.some(([v]) => v === style) ? style : 'auto',
+        opts: aiParseOpts(Store.get('ai_opts', '')).opts || null,
     };
 }
-// 每个模型的能力记录: { effort: 模型列表标明能否思考, src: 'meta', rejected: [接口拒绝过的思考参数], noCap: 接口不认输出长度上限 }
+// 每个模型的能力记录: { effort: 模型列表标明能否思考, src: 'meta', rejected: [接口拒绝过的提供商选项], noCap: 接口不认输出长度上限,
+//   jsonFails: 连续几次没按 JSON 格式返回, noJson: 格式多次不对, 以后不再按 JSON 数组发送 }
 let aiCapsMemo = null; // ai_caps 可能有几百个模型: 内存里留一份, 免得每次请求都深拷贝; 其他标签页修改时由 Settings 清掉
 const aiCapsAll = () => { if (!aiCapsMemo) { const v = Store.get('ai_caps', null); aiCapsMemo = v && typeof v === 'object' ? v : {}; } return aiCapsMemo; };
 const aiCaps = model => aiCapsAll()[model] || {};
@@ -463,34 +474,39 @@ function aiError(err) {
     return err;
 }
 
-// 自动判断写法: 先看接口地址(官方接口), 再看模型名(new-api、one-api 等网关转发时)
-function aiAutoStyle(base, model) {
+// 按接口地址和模型名推荐模板(面板里标出「推荐」, 旧版设置迁移时也用它); 认不出时返回 ''
+function aiSuggest(base, model) {
     let host = '';
     try { host = new URL(base).hostname.toLowerCase(); } catch (e) { /* 地址无效 */ }
     const m = String(model || '').toLowerCase();
     if (/(^|\.)openrouter\.ai$/.test(host)) return 'openrouter';
-    if (/(^|\.)anthropic\.com$/.test(host)) return 'claude';
-    if (/deepseek|claude|haiku|sonnet|opus/.test(m)) return 'lean';
-    if (/(^|\.)(bigmodel\.cn|z\.ai|volces\.com)$/.test(host) || /glm-(4\.[5-9]|[5-9])|doubao/.test(m)) return 'thinking';
     if (/dashscope/.test(host) || /qwen3/.test(m)) return 'qwen';
-    return 'openai';
+    if (/gemini/.test(m)) return 'gemini';
+    if (/(^|\.)(anthropic\.com|deepseek\.com|bigmodel\.cn|z\.ai|volces\.com)$/.test(host) || /claude|haiku|sonnet|opus|deepseek|glm-|doubao/.test(m)) return 'thinking';
+    if (/(^|\/)(o\d|gpt-5)/.test(m)) return 'openai';
+    return '';
 }
-// 某种写法下某一档要发送的参数(可能有多种候选, 依次尝试); lean: 发送后模型基本不思考
-function aiThink(style, effort) {
-    const off = effort === 'none' || effort === 'minimal';
-    if (!effort) return { variants: [], lean: style === 'lean' || style === 'claude' };
-    switch (style) {
-        case 'openai': return { variants: effort === 'none' ? [{ reasoning_effort: 'none' }, { reasoning_effort: 'minimal' }] : [{ reasoning_effort: effort }], lean: off };
-        case 'lean': return { variants: off ? [] : [{ reasoning_effort: effort }], lean: off };
-        case 'openrouter': return { variants: [effort === 'none' ? { reasoning: { enabled: false } } : { reasoning: { effort, exclude: true } }], lean: off };
-        case 'thinking': return { variants: [{ thinking: { type: off ? 'disabled' : 'enabled' } }], lean: off };
-        case 'qwen': return { variants: [off ? { enable_thinking: false } : { enable_thinking: true, thinking_budget: AI_BUDGET[effort] }], lean: off };
-        case 'vllm': return { variants: [{ chat_template_kwargs: { enable_thinking: !off } }], lean: off };
-        case 'claude': return { variants: off ? [] : [{ thinking: { type: 'enabled', budget_tokens: AI_BUDGET[effort] } }], lean: off };
-        default: return { variants: [], lean: false };
-    }
+// 选项里有没有写思考相关的字段(set), 以及是否明确关闭了思考(off)
+function aiThinkOpts(o) {
+    if (!o) return { set: false, off: false };
+    const t = o.thinking, r = o.reasoning, k = o.chat_template_kwargs;
+    const set = ['reasoning_effort', 'thinking', 'enable_thinking', 'reasoning', 'thinking_budget'].some(f => f in o) || !!(k && 'enable_thinking' in k);
+    const off = ['none', 'minimal'].includes(o.reasoning_effort) || !!(t && t.type === 'disabled') || o.enable_thinking === false
+        || !!(r && (r.enabled === false || r.effort === 'none')) || !!(k && k.enable_thinking === false);
+    return { set, off };
 }
-// 参数的文字形式(显示给用户, 也用作「被拒绝」记录的键): { thinking: { type: 'disabled' } } -> thinking.type=disabled
+// 按不思考处理(设置输出上限): 模型列表标明不支持思考, 或选项关闭了思考, 或没写思考字段而模型默认不思考; 推理专用模型除外
+function aiLean(model, opts) {
+    if (AI_FORCED_THINK.test(model || '')) return false;
+    const t = aiThinkOpts(opts), caps = aiCaps(model);
+    return (caps.src === 'meta' && caps.effort === false) || t.off || (!t.set && AI_LEAN_MODEL.test(model || ''));
+}
+// 实际要发送的选项: 这个模型的接口拒绝过的(400 后不带选项重发成功)不再发送; 改了选项或换了模型会重新尝试
+function aiSendOpts(cfg) {
+    if (!cfg.opts) return null;
+    return (aiCaps(cfg.model).rejected || []).includes(aiSig(cfg.opts)) ? null : cfg.opts;
+}
+// 选项的文字形式(显示给用户, 也用作「被拒绝」记录的键): { thinking: { type: 'disabled' } } -> thinking.type=disabled
 function aiSig(v) {
     const out = [];
     const walk = (o, p) => {
@@ -502,35 +518,28 @@ function aiSig(v) {
     walk(v || {}, '');
     return out.join(', ');
 }
-function aiPlan(cfg) {
-    const style = cfg.style && cfg.style !== 'auto' ? cfg.style : aiAutoStyle(cfg.base, cfg.model);
-    const caps = aiCaps(cfg.model);
-    const metaOff = caps.src === 'meta' && caps.effort === false; // 模型列表标明不支持思考: 本来就不思考
-    const forced = AI_FORCED_THINK.test(cfg.model || '');
-    const t = metaOff ? { variants: [], lean: true } : aiThink(style, cfg.effort);
-    const rejected = caps.rejected || [];
-    const variants = t.variants.filter(v => !rejected.includes(aiSig(v)));
-    return { style, forced, metaOff, all: t.variants, variants, lean: !forced && t.lean && (!t.variants.length || variants.length > 0) };
+// 控制面板里「提供商选项」下方的说明
+function aiOptsInfo(cfg) {
+    let s = !cfg.opts ? '不发送额外参数' : aiSendOpts(cfg) ? '将合并进请求：' + aiSig(cfg.opts) : '该模型的接口不接受这些选项（HTTP 400），目前不会发送；修改选项后会重新尝试';
+    if (AI_FORCED_THINK.test(cfg.model || '')) s += '。注意：这是推理专用模型，思考关不掉，追求速度可换非思考版本（如 deepseek-chat）';
+    return s;
 }
-// 控制面板里「思考程度」下方的说明
-function aiThinkInfo(cfg) {
-    if (!cfg.model) return '';
-    const p = aiPlan(cfg);
-    const name = (AI_STYLES.find(([v]) => v === p.style) || [])[1] || p.style;
-    let s;
-    if (p.metaOff) s = '模型列表标明该模型不支持思考，不发送思考参数';
-    else if (p.variants.length) s = '将发送 ' + p.variants.map(aiSig).join('；不被接受时改为 ');
-    else if (p.all.length) s = '接口不接受这一档的思考参数，实际不会发送';
-    else if (p.lean) s = '该模型默认不思考，无需发送参数';
-    else s = cfg.effort ? '这种写法下不发送思考参数' : '不发送思考参数，由模型自己决定';
-    if (p.forced) s += '。注意：这是推理专用模型，思考关不掉，追求速度可换非思考版本（如 deepseek-chat）';
-    return `${cfg.style === 'auto' ? '自动 → ' : ''}${name}。${s}`;
+// 1.2 及之前的「思考程度/思考参数写法」: 选了关闭思考时换成推荐的模板, 然后删掉旧设置
+function aiMigrate() {
+    if (!Store.has('ai_effort') && !Store.has('ai_style')) return;
+    const effort = Store.get('ai_effort', '');
+    if (!Store.has('ai_opts') && (effort === 'none' || effort === 'minimal')) {
+        const t = AI_TEMPLATES.find(x => x.id === aiSuggest(aiBase(Store.get('ai_base', '')), Store.get('ai_model', '')));
+        if (t) Store.set('ai_opts', aiFmtOpts(t.opts));
+    }
+    Store.del('ai_effort');
+    Store.del('ai_style');
 }
 const aiCapField = model => (/(^|\/)(o\d|gpt-5)/i.test(model) ? 'max_completion_tokens' : 'max_tokens');
 // 输出长度上限: 中文译文的 token 数大致不超过原文字符数的 1.5 倍, 再留些余量
 const aiTokenCap = (chars, items) => Math.min(8192, Math.max(512, Math.ceil(chars * 1.5) + 32 * items + 256));
 
-// 发出一次请求; extra 是思考参数, cap 是输出长度上限(0 表示不限)
+// 发出一次请求; extra 是提供商选项, cap 是输出长度上限(0 表示不限)
 async function aiChat(cfg, messages, { extra = null, cap = 0, timeout = 60000 } = {}) {
     const body = { model: cfg.model, messages, stream: false, ...(extra || {}) };
     if (cap) body[aiCapField(cfg.model)] = cap;
@@ -547,7 +556,7 @@ async function aiChat(cfg, messages, { extra = null, cap = 0, timeout = 60000 } 
     const text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     const finish = choice && choice.finish_reason;
     if (!text || (cap && finish === 'length')) {
-        const err = new TranslateError(text ? 'LLM 输出达到长度上限' : 'LLM 接口返回内容为空' + (finish === 'length' ? '（输出被截断，可调低思考程度）' : ''));
+        const err = new TranslateError(text ? 'LLM 输出达到长度上限' : 'LLM 接口返回内容为空' + (finish === 'length' ? '（输出被截断，可在提供商选项里关闭思考）' : ''));
         err.truncated = finish === 'length';
         throw err;
     }
@@ -557,41 +566,33 @@ async function aiChat(cfg, messages, { extra = null, cap = 0, timeout = 60000 } 
     const thought = [msg.reasoning_content, msg.reasoning, inline].filter(s => typeof s === 'string').join('').trim();
     return { text, think: tokens ? `${tokens} tokens` : thought ? `约 ${thought.length} 字` : '' };
 }
-// 翻译请求: 按写法带上思考参数; 接口不接受(400)时依次换下一种, 最后不带参数, 并记下来以后不再发送
-// 模型不思考时按原文长度限制输出, 防止失控输出; 被截断或接口不认这个参数时去掉上限重发
+// 翻译请求: 带上提供商选项; 接口不接受(400)时不带选项重发, 成功后记下来, 这个模型以后不再发送这组选项
+// 按不思考处理时按原文长度限制输出, 防止失控输出; 被截断或接口不认这个参数时去掉上限重发; 选项里自己写了上限时不再设置
 async function aiCall(cfg, messages, { chars = 0, items = 1, timeout = 60000 } = {}) {
-    const plan = aiPlan(cfg);
-    let cap = plan.lean && chars && !aiCaps(cfg.model).noCap ? aiTokenCap(chars, items) : 0;
+    const capFor = o => (chars && !(o && ('max_tokens' in o || 'max_completion_tokens' in o)) && !aiCaps(cfg.model).noCap && aiLean(cfg.model, o) ? aiTokenCap(chars, items) : 0);
     const send = async extra => {
+        const cap = capFor(extra);
         try {
             return await aiChat(cfg, messages, { extra, cap, timeout });
         } catch (err) {
             const capErr = err.status === 400 && /max_(completion_)?tokens/i.test(err.message);
             if (!cap || !(err.truncated || capErr)) throw err;
             if (capErr) setAiCaps(cfg.model, { noCap: true });
-            cap = 0;
             return aiChat(cfg, messages, { extra, timeout });
         }
     };
-    const bad = [];
-    const remember = () => {
-        if (!bad.length) return;
-        setAiCaps(cfg.model, { rejected: [...new Set([...(aiCaps(cfg.model).rejected || []), ...bad])] });
-        console.warn(`[Glossa] 接口不接受思考参数「${bad.join('；')}」，以后不再发送`);
-    };
-    for (const v of plan.variants) {
-        try {
-            const r = await send(v);
-            remember();
-            return { ...r, sent: aiSig(v) };
-        } catch (err) {
-            if (err.status !== 400) throw err;
-            bad.push(aiSig(v));
-        }
+    const opts = aiSendOpts(cfg);
+    if (!opts) return { ...await send(null), sent: '' };
+    const sig = aiSig(opts);
+    try {
+        return { ...await send(opts), sent: sig };
+    } catch (err) {
+        if (err.status !== 400) throw err;
     }
     const r = await send(null);
-    remember();
-    return { ...r, sent: '' };
+    setAiCaps(cfg.model, { rejected: [...new Set([...(aiCaps(cfg.model).rejected || []), sig])] });
+    console.warn(`[Glossa] 接口不接受提供商选项「${sig}」，这个模型以后不再发送`);
+    return { ...r, sent: '', rejected: sig };
 }
 // 批量结果: 模型可能包一层 ```json 代码块或多说几句, 取出其中的 JSON 数组; 项数或类型不对返回 null
 function parseAiList(text, n) {
@@ -602,6 +603,14 @@ function parseAiList(text, n) {
         const v = JSON.parse(s.slice(a, b + 1));
         return Array.isArray(v) && v.length === n && v.every(x => typeof x === 'string') ? v : null;
     } catch (e) { return null; }
+}
+// 模型答非所问: 自我介绍、拒绝翻译、把原文当成提问来回答(经 Kiro 等代理转发时常见, 代理会加上自己的身份提示词); 原文本身含这些话时不算
+const AI_REFUSAL = /\b(I['’]?m|I am) (Kiro|Claude|ChatGPT|an AI|a (large )?language model|an? (AI )?(assistant|development environment))|\bnot a translat(ion|or)\b|\bI (can(no|['’])?t|won['’]?t|am unable to) (help|assist|follow|translate|discuss|do that|adopt|comply)|\bas an AI\b|\bI appreciate (the|you|your)\b|我是\s*(Kiro|Claude|ChatGPT|一个\s*AI|AI|人工智能)|作为(一个)?\s*AI|我不是(一个)?翻译|(无法|不能)(为你|帮你)?(翻译|遵循|按照)/i;
+function aiNotTranslation(src, out) {
+    const s = String(src || ''), o = String(out || '').trim();
+    if (!o) return true;
+    if (AI_REFUSAL.test(o) && !AI_REFUSAL.test(s)) return true;
+    return s.trim().length >= 20 && o.length > s.length * 3 + 80; // 译文远长于原文: 多半是在回答问题
 }
 // 获取模型列表(GET /models); OpenRouter 等会列出模型支持的参数, 顺便记下能否思考
 async function aiListModels(cfg) {
@@ -852,30 +861,66 @@ ENGINES[AI_ENGINE] = defineEngine({
     maxChars: 2000, batchSize: 4, batchChars: 1200, concurrency: 6, // 并发遇到限流会自动减半, 见 Translator.throttle
     ready() { const c = aiCfg(); return !!(c.base && c.model); },
     cacheTag() { return aiCfg().model; }, // 换模型后不沿用旧模型的缓存译文
+    badCache: (text, value) => aiNotTranslation(text, value), // 旧版本可能把拒绝翻译的回复存成了译文
     async translateBatch(texts) {
         const cfg = aiCfg();
         if (!cfg.base || !cfg.model) throw new TranslateError('LLM 翻译未配置：请在控制面板「全局设置 → LLM 翻译」填写接口地址并选择模型', { fatal: true });
-        const one = t => aiCall(cfg, [{ role: 'system', content: AI_PROMPT }, { role: 'user', content: t }], { chars: t.length }).then(r => r.text);
-        if (texts.length === 1) return [await one(texts[0])];
-        const input = JSON.stringify(texts);
-        const batch = await aiCall(cfg, [{ role: 'system', content: AI_BATCH_PROMPT }, { role: 'user', content: input }], { chars: input.length, items: texts.length });
-        const list = parseAiList(batch.text, texts.length);
-        if (list) return list;
-        console.warn('[Glossa] LLM 没有按格式返回批量结果，改为逐条翻译');
-        // 逐条翻译(每批最多 2 条同时): 单条因内容被拒(400 等)只让这一条报错; 限流、配置、网络与 5xx 错误抛给上层退避/重试(整批重发)
-        const out = new Array(texts.length).fill('');
+        const caps = () => aiCaps(cfg.model);
+        const plain = t => aiCall(cfg, [{ role: 'system', content: AI_PROMPT }, { role: 'user', content: t }], { chars: t.length }).then(r => r.text);
+        // 按 JSON 数组发送: 模型更容易把原文当成待处理的数据, 答非所问时也解析不出数组, 能直接识别
+        // 格式不对且回复不是拒绝翻译时计数, 连续 AI_JSON_FAILS 次后这个模型改为逐条直接发原文
+        const asJson = async list => {
+            const input = JSON.stringify(list);
+            const r = await aiCall(cfg, [{ role: 'system', content: AI_BATCH_PROMPT }, { role: 'user', content: input }], { chars: input.length, items: list.length });
+            const out = parseAiList(r.text, list.length);
+            if (out) { if (caps().jsonFails) setAiCaps(cfg.model, { jsonFails: 0 }); return { out }; }
+            if (aiNotTranslation(input, r.text)) return { refused: true };
+            const n = (caps().jsonFails || 0) + 1;
+            setAiCaps(cfg.model, { jsonFails: n, ...(n >= AI_JSON_FAILS ? { noJson: true } : {}) });
+            if (n === AI_JSON_FAILS) console.warn(`[Glossa] 「${cfg.model}」多次没有按 JSON 格式返回，以后改为逐条直接发送原文`);
+            return {};
+        };
+        // 单条: 先按 JSON 发, 拒绝翻译时再试一次, 格式不对时改为直接发原文; 仍不是译文时按「失败时自动切换引擎」改用免 Key 引擎翻这一条
+        const one = async t => {
+            let json = !caps().noJson;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                if (json) {
+                    const r = await asJson([t]);
+                    if (r.out && !aiNotTranslation(t, r.out[0])) return { text: r.out[0] };
+                    if (!r.out && !r.refused) json = false;
+                } else {
+                    const text = await plain(t);
+                    if (!aiNotTranslation(t, text)) return { text };
+                }
+            }
+            const fb = CFG.auto_switch ? Translator.fallbackOrder().find(n => !Translator.recentlyFailed(n)) : null;
+            console.warn(`[Glossa] LLM 没有返回译文（拒绝翻译或答非所问）${fb ? `，这一条改用「${fb}」` : ''}`);
+            if (fb) { try { return { text: (await translateWith(ENGINES[fb], [t]))[0], via: fb }; } catch (e) { /* 备用引擎也失败: 按失败显示 */ } }
+            return { text: '' };
+        };
+        const out = new Array(texts.length).fill(''), via = new Array(texts.length).fill(null);
+        const done = () => { if (via.some(Boolean)) out.via = via; return out; };
+        if (texts.length === 1) { const r = await one(texts[0]); out[0] = r.text; via[0] = r.via || null; return done(); }
+        let todo = texts.map((t, i) => i);
+        if (!caps().noJson) {
+            const r = await asJson(texts);
+            if (r.out) todo = todo.filter(i => { if (aiNotTranslation(texts[i], r.out[i])) return true; out[i] = r.out[i]; return false; });
+            else console.warn('[Glossa] LLM 没有按格式返回批量结果，改为逐条翻译');
+            if (!todo.length) return out;
+        }
+        // 逐条翻译(格式可靠的模型每批最多 2 条同时, 不按 JSON 发送的模型全部同时): 单条因内容被拒(400 等)只让这一条报错; 限流、配置、网络与 5xx 错误抛给上层退避/重试(整批重发)
         const isHard = err => !err || err.fatal || !err.status || err.status === 429 || err.status >= 500 || [401, 403, 404, 456].includes(err.status);
-        let next = 0, hard = null, firstErr = null, ok = 0;
+        let next = 0, hard = null, firstErr = null, ok = texts.length - todo.length;
         const worker = async () => {
-            while (next < texts.length && !hard) {
-                const i = next++;
-                try { out[i] = await one(texts[i]); ok++; } catch (err) { firstErr = firstErr || err; if (isHard(err)) hard = err; }
+            while (next < todo.length && !hard) {
+                const i = todo[next++];
+                try { const r = await one(texts[i]); out[i] = r.text; via[i] = r.via || null; ok++; } catch (err) { firstErr = firstErr || err; if (isHard(err)) hard = err; }
             }
         };
-        await Promise.all([worker(), worker()]);
+        await Promise.all(Array.from({ length: caps().noJson ? todo.length : Math.min(2, todo.length) }, worker));
         if (hard) throw hard;
         if (!ok && firstErr) throw firstErr; // 全部失败: 按整批失败处理
-        return out;
+        return done();
     },
 });
 
@@ -957,7 +1002,8 @@ const Translator = {
     translateUnit(text, urgent = false) {
         const key = Cache.key(cacheName(this.engineName), text);
         const cached = Cache.get(key);
-        if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
+        // 引擎可以判定旧缓存无效(如 LLM 把拒绝翻译的回复存成了译文): 无效时重新翻译
+        if (cached != null && !(this.engine && this.engine.badCache && this.engine.badCache(text, cached))) return Promise.resolve({ text: cached, engine: this.engineName });
         // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
         if (this.inflight.has(text)) {
             if (urgent) this.promote(text);
@@ -1054,6 +1100,8 @@ const Translator = {
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
                     if (!value.trim()) { const e = new TranslateError('翻译异常'); e.engine = name; return item.reject(e); } // 空结果按失败显示, 「重试失败项」能找到它
+                    const via = results.via && results.via[i];
+                    if (via) return item.resolve({ text: value, engine: via }); // 这一条改用了其他引擎: 不记入当前引擎的缓存, 下次仍先用当前引擎
                     Cache.set(Cache.key(cname, item.text), value);
                     item.resolve({ text: value, engine: name });
                 });
@@ -1146,7 +1194,7 @@ function markFatalForKeyed(engine, err) {
         err.fatal = true;
         if (!err.keyHinted) {
             err.keyHinted = true;
-            err.message += err.status === 404 ? '，请检查接口地址与模型名' : err.status === 400 ? '，可检查模型名与思考程度' : '，请检查 API Key 与额度';
+            err.message += err.status === 404 ? '，请检查接口地址与模型名' : err.status === 400 ? '，可检查模型名与提供商选项' : '，请检查 API Key 与额度';
         }
     }
     return err;
@@ -1157,6 +1205,7 @@ async function translateWith(engine, texts) {
     const pieces = texts.map(t => splitText(t, engine.maxChars || 1000));
     const flat = pieces.flat();
     let out = [];
+    const via = []; // 引擎对某几条改用了其他引擎时(translateBatch 结果带 via), 按原文记下实际引擎
     if (engine.translateBatch) {
         for (let i = 0; i < flat.length;) {
             let j = i, chars = 0;
@@ -1164,18 +1213,25 @@ async function translateWith(engine, texts) {
                 chars += flat[j].length;
                 j++;
             }
-            out.push(...await engine.translateBatch(flat.slice(i, j)));
+            const r = await engine.translateBatch(flat.slice(i, j));
+            out.push(...r);
+            for (let q = 0; q < r.length; q++) via.push((r.via && r.via[q]) || null);
             i = j;
         }
     } else {
         out = await Promise.all(flat.map(t => engine.translate(t)));
     }
     let k = 0;
-    return pieces.map(ch => {
+    const by = [];
+    const result = pieces.map((ch, n) => {
         const res = out.slice(k, k + ch.length);
+        const v = [...new Set(via.slice(k, k + ch.length).filter(Boolean))];
+        if (v.length) by[n] = v.join(' + ');
         k += ch.length;
         return ch.length === 1 ? res[0] : joinChunks(ch, res);
     });
+    if (by.length) result.via = by;
+    return result;
 }
 
 /* ============================ DOM 工具 ============================ */
@@ -2517,6 +2573,11 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .ai .sub{margin-top:3px}
 .ai-foot{padding:8px 0 2px}
 .ai-st{flex:1;min-width:0;word-break:break-all}
+.inp.code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.5;resize:vertical;min-height:64px;white-space:pre;overflow:auto;tab-size:2}
+.tpl{flex-wrap:wrap;gap:6px;margin-top:6px}
+.tpl .sbtn{padding:2px 8px}
+.tpl .sbtn.rec{border-color:var(--accent);color:var(--accent)}
+.tpl .sbtn.rec::after{content:" · 推荐"}
 .combo{position:relative;flex:1;min-width:0}
 .ai-menu{display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:3;max-height:232px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.18);padding:4px}
 .ai-menu.on{display:block}
@@ -2648,7 +2709,7 @@ function initPanel() {
         return s;
     };
     const keyHint = name => (name === AI_ENGINE && !ENGINES[AI_ENGINE].ready() ? 'LLM 翻译需要先在「全局设置 → LLM 翻译」填写接口地址并选择模型' : '');
-    // LLM 翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型后自动测试连接, 并检测能否调节思考程度
+    // LLM 翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型或改了提供商选项后自动测试连接
     const renderAi = onChange => {
         const st = h('div', { className: 'sub ai-st' });
         const setSt = (text, bad = false) => { st.textContent = text; st.style.color = bad ? 'var(--bad)' : ''; };
@@ -2661,9 +2722,11 @@ function initPanel() {
         const menu = h('div', { className: 'ai-menu' });
         menu.addEventListener('mousedown', e => e.preventDefault()); // 点列表任何位置(含空白处、滚动条)输入框都不失焦
         const combo = h('div', { className: 'combo' }, model, menu);
-        const effort = h('select', {}, AI_EFFORTS.map(([v, label]) => h('option', { value: v, textContent: label })));
-        const style = h('select', {}, AI_STYLES.map(([v, label]) => h('option', { value: v, textContent: label })));
-        const effortSub = h('div', { className: 'sub' });
+        // 提供商选项: JSON 原样合并进请求体; 点模板直接填入, 按接口地址和模型名推荐的模板高亮
+        const opts = h('textarea', { className: 'inp code', rows: 5, spellcheck: false, placeholder: '{\n  "thinking": { "type": "disabled" }\n}' });
+        const optsSub = h('div', { className: 'sub' });
+        const tplBtns = AI_TEMPLATES.map(t => h('button', { type: 'button', className: 'sbtn', textContent: t.name, title: aiFmtOpts(t.opts), onclick: () => setOpts(aiFmtOpts(t.opts)) }));
+        const tpls = h('div', { className: 'line tpl' }, h('span', { className: 'sub', textContent: '模板' }), tplBtns, h('button', { type: 'button', className: 'sbtn', textContent: '清空', onclick: () => setOpts('') }));
         const warn = h('div', { className: 'hint' });
         // 本机/内网: localhost、单标签主机名、.local、IPv4 私有网段、IPv6 回环/ULA/链路本地
         const isLocalHost = hn => /^localhost$|^[^.:]+$|\.local$/i.test(hn)
@@ -2732,13 +2795,15 @@ function initPanel() {
             menu.classList.add('on');
             markAct();
         };
-        const fillEffort = () => {
+        // sync: 用已保存的值刷新输入框(正在编辑时不刷新); 平时只校验, 格式不对时下方显示原因
+        const fillOpts = (sync = false) => {
             const c = aiCfg();
-            const caps = c.model ? aiCaps(c.model) : {};
-            effort.value = c.effort;
-            style.value = c.style;
-            effort.disabled = caps.src === 'meta' && caps.effort === false;
-            effortSub.textContent = aiThinkInfo(c);
+            if (sync && opts.getRootNode().activeElement !== opts) opts.value = gmStr('ai_opts');
+            const rec = aiSuggest(c.base, c.model);
+            tplBtns.forEach((b, i) => b.classList.toggle('rec', AI_TEMPLATES[i].id === rec));
+            const err = aiParseOpts(opts.value).error;
+            optsSub.textContent = err || aiOptsInfo(c);
+            optsSub.style.color = err || (c.opts && !aiSendOpts(c)) ? 'var(--bad)' : '';
         };
         const fetchModels = async (quiet = false) => {
             if (busy) { qFetch = true; return; }
@@ -2751,7 +2816,7 @@ function initPanel() {
                 if (aiCfg().base !== c.base) return; // 获取期间地址又改了: 丢弃旧地址的结果
                 Store.set('ai_models', list);
                 fillModels();
-                fillEffort();
+                fillOpts();
                 setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可直接在模型框里输入模型名后按回车', !list.length);
             } catch (err) {
                 setSt('获取模型失败：' + errText(err) + '。可直接在模型框里输入模型名后按回车', true);
@@ -2766,9 +2831,10 @@ function initPanel() {
             try {
                 const r = await aiProbe(c);
                 if (aiCfg().model !== c.model || aiCfg().base !== c.base) return; // 测试期间换了模型或地址: 丢弃旧结果
-                fillEffort();
+                fillOpts();
                 const thinking = r.think ? `模型仍在思考（${r.think}）` : '未思考';
-                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · ${thinking}${r.sent ? ' · 已发送 ' + r.sent : ''} · 测试译文：${r.text.slice(0, 30)}`, !!(r.think && (c.effort === 'none' || c.effort === 'minimal')));
+                const sent = r.rejected ? ' · 接口不接受提供商选项，已不带选项重发' : r.sent ? ' · 已发送 ' + r.sent : '';
+                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · ${thinking}${sent} · 测试译文：${r.text.slice(0, 30)}`, !!r.rejected || !!(r.think && aiThinkOpts(c.opts).off));
             } catch (err) {
                 setSt('测试失败：' + errText(err), true);
             } finally { done(); }
@@ -2790,7 +2856,7 @@ function initPanel() {
             v = String(v || '').trim();
             if (v === aiCfg().model) return;
             Store.put('ai_model', v);
-            fillEffort();
+            fillOpts();
             changed();
             if (v) probe();
         };
@@ -2815,26 +2881,28 @@ function initPanel() {
         });
         // Esc: 正在搜索模型时只收起列表, 不关闭面板
         popHook = () => (model.getRootNode().activeElement === model ? (model.blur(), true) : false);
-        effort.addEventListener('change', () => {
-            Store.put('ai_effort', effort.value);
-            fillEffort();
-            applied();
-        });
-        style.addEventListener('change', () => {
-            Store.put('ai_style', style.value);
-            fillEffort();
-            applied();
-        });
+        // 失焦或点模板时保存; 格式不对不保存(输入的内容保留, 下方显示原因)
+        const saveOpts = () => {
+            const v = opts.value.trim();
+            fillOpts();
+            if (aiParseOpts(v).error || v === gmStr('ai_opts').trim()) return;
+            Store.put('ai_opts', v);
+            fillOpts();
+            changed();
+            if (aiCfg().model) probe();
+        };
+        const setOpts = v => { opts.value = v; saveOpts(); };
+        opts.addEventListener('input', () => fillOpts());
+        opts.addEventListener('change', saveOpts);
         fillModels();
-        fillEffort();
+        fillOpts(true);
         updWarn();
         if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama，以及 new-api 等网关');
         return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'LLM 翻译' }),
             field('接口地址', base),
             field('API Key', key), warn,
             field('模型', h('div', { className: 'line' }, combo, fetchBtn)),
-            field('思考参数写法', style),
-            field('思考程度', h('div', {}, effort, effortSub)),
+            field('提供商选项', h('div', {}, opts, tpls, optsSub)),
             h('div', { className: 'line ai-foot' }, st, testBtn));
     };
 
@@ -3127,7 +3195,7 @@ const Settings = {
         if (!Store.canListen) return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
-        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'ai_base', 'apikey:ai', 'ai_model', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => Store.key.rule(r)),
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'ai_base', 'apikey:ai', 'ai_model', 'ai_opts', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => Store.key.rule(r)),
             ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => Store.key.site(s, k)))];
         for (const key of keys) Store.listen(key, () => this.scheduleApply());
         // 其他标签页修好了 AI 配置: 本页立即解除因配置错误进入的暂停

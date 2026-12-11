@@ -74,17 +74,16 @@ Tampermonkey 会按设置的间隔自动检查更新，也可以在管理面板�
 1. **接口地址**：填服务商的 OpenAI 兼容地址，可以只填域名、填到 `/v1`，或直接粘贴完整的 `/chat/completions` 地址，脚本会自动整理。例如 `https://api.deepseek.com`、`https://dashscope.aliyuncs.com/compatible-mode/v1`、`https://openrouter.ai/api/v1`、`http://localhost:11434`（Ollama）。
 2. **API Key**：本地模型可留空。Key 只保存在 Tampermonkey 的脚本存储里，只发给你填的接口地址。
 3. **模型**：填好地址和 Key 后自动获取模型列表（已过滤掉向量、语音、绘图等非对话模型）。模型框可直接输入搜索，支持模糊匹配（如 `gpt4o` 能找到 `gpt-4o-mini`，`ds chat` 能找到 `deepseek-chat`），↑↓ 选择、回车确认；列表里没有的模型可直接输入名称后回车使用。
-4. **思考参数写法**：各家接口控制思考的字段不一样，默认「自动判断」，先看接口地址，再看模型名（经 new-api 等网关转发时）。也可以手动指定：
-   - `reasoning_effort`：OpenAI、Gemini 等。
-   - 默认不思考的模型：经网关的 DeepSeek、Claude 等。关闭思考时不发送任何参数，选了思考档位才发送 `reasoning_effort`。
-   - `reasoning`：OpenRouter。
-   - `thinking.type`：智谱 GLM、火山方舟豆包等。
-   - `enable_thinking`：阿里百炼 Qwen3。
-   - `chat_template_kwargs`：vLLM、SGLang 自建。
-   - `thinking.budget_tokens`：Anthropic 官方接口。
-   - 从不发送。
-5. **思考程度**：默认不发送，由模型自己决定。可选「关闭思考（推荐）」、最少、低、中、高。下方会显示实际要发送的参数。接口不接受某种参数（HTTP 400）时，自动换下一种候选，最后不带参数，并记下来以后不再发送。OpenRouter 等在模型列表里标明了支持参数的，直接按列表判断。`deepseek-reasoner` 这类推理专用模型的思考关不掉，追求速度请换非思考版本（如 `deepseek-chat`）。
-6. **测试**：选好模型后自动测试连接，显示用时、实际发送的思考参数，以及模型是否仍在思考（按返回的推理 token 数或思考内容判断）。
+4. **提供商选项**：一段 JSON，原样合并进请求体，用来关闭思考、设置温度等。各家写法不一样，下方给了常用模板，点一下直接填入；按接口地址和模型名推荐的模板会标「推荐」：
+   - OpenAI（GPT-5、o 系列）：`{"reasoning_effort": "minimal"}`
+   - Gemini：`{"reasoning_effort": "none"}`
+   - Claude、DeepSeek、智谱 GLM、火山方舟豆包：`{"thinking": {"type": "disabled"}}`
+   - 阿里百炼 Qwen3：`{"enable_thinking": false}`
+   - OpenRouter：`{"reasoning": {"enabled": false}}`
+   - vLLM、SGLang 自建：`{"chat_template_kwargs": {"enable_thinking": false}}`
+
+   留空就不发送额外参数，由模型自己决定。`model`、`messages`、`stream` 由脚本控制，不能填。接口不接受这些选项（HTTP 400）时，自动不带选项重发，并记下来这个模型以后不再发送；改了选项或换了模型会重新尝试。`deepseek-reasoner` 这类推理专用模型的思考关不掉，追求速度请换非思考版本（如 `deepseek-chat`）。
+5. **测试**：选好模型或改了提供商选项后自动测试连接，显示用时、实际发送的选项，以及模型是否仍在思考（按返回的推理 token 数或思考内容判断）。
 
 说明：
 

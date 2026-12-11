@@ -13,7 +13,15 @@ const ctx = {
     GM_xmlhttpRequest(d) {
         const body = d.data ? JSON.parse(d.data) : null;
         calls.push({ method: d.method, url: d.url, headers: d.headers, body });
-        const r = handler(d, body);
+        let r = handler(d, body);
+        // ok(文本) 遇到按 JSON 数组发送的请求时, 自动按同样项数包成 JSON 数组(<think> 留在外面); raw(文本) 原样返回
+        if (r && typeof r.auto === 'string' && body && body.messages && /JSON 字符串数组/.test(body.messages[0].content) && !/^\s*[[`]/.test(r.auto.replace(/^<think>[\s\S]*?<\/think>\s*/i, ''))) {
+            const u = body.messages[body.messages.length - 1].content;
+            let arr = null;
+            try { arr = JSON.parse(u.slice(u.indexOf('['))); } catch (e) { /* 不是数组 */ }
+            const m = /^(<think>[\s\S]*?<\/think>\s*)?([\s\S]*)$/i.exec(r.auto);
+            if (Array.isArray(arr)) r = raw((m[1] || '') + JSON.stringify(arr.map(() => m[2])));
+        }
         setTimeout(() => d.onload(r), 0);
     },
     GM_registerMenuCommand() {}, GM_addValueChangeListener() {},
@@ -23,9 +31,10 @@ const ctx = {
 ctx.window = ctx; ctx.top = ctx; ctx.self = ctx;
 ctx.document = { location: ctx.location };
 vm.createContext(ctx);
-vm.runInContext(src + '\n;globalThis.__x = { aiBase, aiCfg, parseAiList, aiCall, aiListModels, aiProbe, aiCaps, aiPlan, aiSig, aiAutoStyle, aiThinkInfo, cacheName, ENGINES, AI_ENGINE, Translator, markFatalForKeyed, resolveEngineName, DEFAULT_ENGINE, shortEngine, TranslateError, CFG, aiFuzzyFilter, rules, siteLabel, ruleLabel, siteOf, SITES };', ctx);
+vm.runInContext(src + '\n;globalThis.__x = { aiBase, aiCfg, parseAiList, aiCall, aiListModels, aiProbe, aiCaps, aiSig, aiSuggest, aiParseOpts, aiFmtOpts, aiLean, aiOptsInfo, AI_TEMPLATES, migrateSettings, SETTINGS_SCHEMA, aiNotTranslation, Cache, cacheName, ENGINES, AI_ENGINE, Translator, markFatalForKeyed, resolveEngineName, DEFAULT_ENGINE, shortEngine, TranslateError, CFG, aiFuzzyFilter, rules, siteLabel, ruleLabel, siteOf, SITES };', ctx);
 const x = ctx.__x;
-const ok = text => ({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content: text }, finish_reason: 'stop' }] }) });
+const raw = text => ({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content: text }, finish_reason: 'stop' }] }) });
+const ok = text => ({ ...raw(text), auto: text });
 const reset = () => { for (const k of Object.keys(store)) delete store[k]; calls.length = 0; };
 
 // Promise 永远不结束时进程会以退出码 0 静默退出, 这里把没跑完算作失败
@@ -105,20 +114,22 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     assert.ok(!('max_tokens' in calls[0].body), '可能思考的模型不限制输出长度');
     assert.ok(!('tools' in calls[0].body) && !('tool_choice' in calls[0].body));
 
-    // 思考程度 400 回退并记录
-    calls.length = 0; store.ai_effort = 'high';
+    // 提供商选项: 原样合并进请求; 接口不接受(400)时不带选项重发并记录, 以后不再发送; 改了选项会重新尝试
+    calls.length = 0; store.ai_opts = '{"reasoning_effort": "high", "temperature": 0}';
     handler = (d, b) => (b.reasoning_effort ? { status: 400, responseText: JSON.stringify({ error: { message: 'Unrecognized request argument: reasoning_effort' } }) } : ok('世界'));
     assert.deepStrictEqual([...await ai.translateBatch(['World'])], ['世界']);
     assert.strictEqual(calls.length, 2);
     assert.strictEqual(calls[0].body.reasoning_effort, 'high');
-    assert.ok(!('reasoning_effort' in calls[1].body));
-    assert.deepStrictEqual([...x.aiCaps('m1').rejected], ['reasoning_effort=high']);
+    assert.strictEqual(calls[0].body.temperature, 0);
+    assert.ok(!('reasoning_effort' in calls[1].body) && !('temperature' in calls[1].body));
+    assert.deepStrictEqual([...x.aiCaps('m1').rejected], ['reasoning_effort=high, temperature=0']);
     calls.length = 0;
     await ai.translateBatch(['World']);
-    assert.strictEqual(calls.length, 1, '被拒绝的档位不再发送');
+    assert.strictEqual(calls.length, 1, '被拒绝的选项不再发送');
     assert.ok(!('reasoning_effort' in calls[0].body));
-    // 换一档仍会发送
-    calls.length = 0; store.ai_effort = 'low'; handler = () => ok('好');
+    assert.ok(/不接受/.test(x.aiOptsInfo(x.aiCfg())));
+    // 改了选项仍会发送
+    calls.length = 0; store.ai_opts = '{"reasoning_effort":"low"}'; handler = () => ok('好');
     await ai.translateBatch(['ok']);
     assert.strictEqual(calls[0].body.reasoning_effort, 'low');
 
@@ -136,15 +147,16 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     assert.ok(!free.fatal, '免 Key 引擎 403 不致命');
 
     // 批量: 正常 JSON 数组
-    delete store.ai_effort; calls.length = 0;
+    delete store.ai_opts; calls.length = 0;
     handler = (d, b) => { const m = b.messages[1].content; const arr = JSON.parse(m.slice(m.indexOf('['))); return ok('```json\n' + JSON.stringify(arr.map(t => '译' + t)) + '\n```'); };
     assert.deepStrictEqual([...await ai.translateBatch(['a', 'b', 'c'])], ['译a', '译b', '译c']);
     assert.strictEqual(calls.length, 1);
-    // 批量: 格式不对 -> 逐条
+    // 批量: 格式不对 -> 逐条; 单条按 JSON 也不对时改为直接发原文, 多次后记下这个模型不再按 JSON 发送
     calls.length = 0;
-    handler = (d, b) => { const m = b.messages[1].content; return /JSON 字符串数组/.test(b.messages[0].content) ? ok('抱歉我只能翻译一条') : ok('译' + m); };
+    handler = (d, b) => { const m = b.messages[1].content; return /JSON 字符串数组/.test(b.messages[0].content) ? raw('抱歉我只能翻译一条') : ok('译' + m); };
     assert.deepStrictEqual([...await ai.translateBatch(['a', 'b', 'c', 'd', 'e'])], ['译a', '译b', '译c', '译d', '译e']);
-    assert.strictEqual(calls.length, 6);
+    assert.ok(calls.length <= 8, String(calls.length));
+    assert.strictEqual(x.aiCaps('m1').noJson, true);
 
     // 空内容/截断
     handler = () => ({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content: '' }, finish_reason: 'length' }] }) });
@@ -170,34 +182,35 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     assert.deepStrictEqual([...await x.aiListModels(x.aiCfg())], ['qwen2.5:7b']);
     await assert.rejects(x.aiListModels({ base: '' }), /接口地址/);
 
-    // 模型列表标明不支持思考(gemini-2.0-flash): 设置了档位也不发送, 按不思考处理(带输出上限)
-    store.ai_model = 'gemini-2.0-flash'; store.ai_effort = 'medium'; calls.length = 0; handler = () => ok('好');
+    // 模型列表标明不支持思考(gemini-2.0-flash): 选项照常发送, 按不思考处理(带输出上限)
+    store.ai_model = 'gemini-2.0-flash'; store.ai_opts = '{"reasoning_effort":"medium"}'; calls.length = 0; handler = () => ok('好');
     await ai.translateBatch(['x']);
-    assert.ok(!('reasoning' in calls[0].body) && !('reasoning_effort' in calls[0].body));
+    assert.strictEqual(calls[0].body.reasoning_effort, 'medium');
     assert.strictEqual(calls[0].body.max_tokens, 512);
     // OpenRouter 关闭思考; gpt-5 系列用 max_completion_tokens
-    store.ai_model = 'openai/gpt-5-mini'; store.ai_effort = 'none'; calls.length = 0;
+    store.ai_model = 'openai/gpt-5-mini'; store.ai_opts = '{"reasoning": {"enabled": false}}'; calls.length = 0;
     await ai.translateBatch(['x']);
     assert.deepStrictEqual(calls[0].body.reasoning, { enabled: false });
     assert.strictEqual(calls[0].body.max_completion_tokens, 512);
     assert.ok(!('max_tokens' in calls[0].body));
 
-    // 测试连接: 报告实际发送的参数和是否思考; none 的两种候选都被拒绝时不带参数
-    reset(); store.ai_base = 'api.example.com'; store.ai_model = 'plain'; store.ai_effort = 'none';
+    // 测试连接: 报告实际发送的选项和是否思考; 选项被拒绝时不带选项重发, 并报告出来
+    reset(); store.ai_base = 'api.example.com'; store.ai_model = 'plain'; store.ai_opts = '{"reasoning_effort":"none"}';
     handler = (d, b) => (b.reasoning_effort ? { status: 400, responseText: '{}' } : ok('你好，世界！'));
     const r = await x.aiProbe(x.aiCfg());
     assert.strictEqual(r.text, '你好，世界！');
     assert.strictEqual(r.sent, '');
-    assert.deepStrictEqual(calls.map(c => c.body.reasoning_effort), ['none', 'minimal', undefined]);
-    assert.deepStrictEqual([...x.aiCaps('plain').rejected], ['reasoning_effort=none', 'reasoning_effort=minimal']);
+    assert.strictEqual(r.rejected, 'reasoning_effort=none');
+    assert.deepStrictEqual(calls.map(c => c.body.reasoning_effort), ['none', undefined]);
     calls.length = 0; await x.aiProbe(x.aiCfg());
-    assert.strictEqual(calls.length, 1, '被拒绝的参数不再尝试');
-    // 第二种候选被接受, 并报告推理 token
+    assert.strictEqual(calls.length, 1, '被拒绝的选项不再尝试');
+    // 换了模型重新尝试; 关闭思考时带输出上限, 并报告推理 token
     store.ai_model = 'thinker'; calls.length = 0;
-    handler = (d, b) => (b.reasoning_effort === 'none' ? { status: 400, responseText: '{}' } : { status: 200, responseText: JSON.stringify({ choices: [{ message: { content: '你好' }, finish_reason: 'stop' }], usage: { completion_tokens_details: { reasoning_tokens: 64 } } }) });
+    handler = () => ({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content: '你好' }, finish_reason: 'stop' }], usage: { completion_tokens_details: { reasoning_tokens: 64 } } }) });
     const r1 = await x.aiProbe(x.aiCfg());
-    assert.strictEqual(r1.sent, 'reasoning_effort=minimal');
+    assert.strictEqual(r1.sent, 'reasoning_effort=none');
     assert.strictEqual(r1.think, '64 tokens');
+    assert.strictEqual(calls[0].body.max_tokens, 512);
     // reasoning_content 也算思考
     handler = () => ({ status: 200, responseText: JSON.stringify({ choices: [{ message: { content: '好', reasoning_content: '想想看' }, finish_reason: 'stop' }] }) });
     assert.strictEqual((await x.aiProbe(x.aiCfg())).think, '约 3 字');
@@ -205,54 +218,68 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     handler = () => ({ status: 500, responseText: '' });
     await assert.rejects(x.aiProbe(x.aiCfg()), e => e.status === 500);
 
-    // 写法自动判断
-    const st = (base, model) => x.aiAutoStyle(x.aiBase(base), model);
-    assert.strictEqual(st('https://newapi.example.com', 'deepseek-chat'), 'lean');
-    assert.strictEqual(st('https://magpie.example.com/v1', 'claude-haiku-4-5'), 'lean');
-    assert.strictEqual(st('openrouter.ai/api/v1', 'deepseek/deepseek-chat'), 'openrouter');
-    assert.strictEqual(st('https://api.anthropic.com/v1', 'claude-haiku-4-5'), 'claude');
-    assert.strictEqual(st('https://open.bigmodel.cn/api/paas/v4', 'glm-4.6'), 'thinking');
-    assert.strictEqual(st('https://gw.example.com', 'doubao-seed-1-6'), 'thinking');
-    assert.strictEqual(st('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'), 'qwen');
-    assert.strictEqual(st('https://gw.example.com', 'qwen3-32b'), 'qwen');
-    assert.strictEqual(st('https://api.openai.com', 'gpt-5-mini'), 'openai');
-    // 各写法发送的参数
-    const sigs = (style, effort) => [...x.aiPlan({ base: 'https://gw.example.com/v1', model: 'm-x', effort, style }).variants].map(v => x.aiSig(v));
-    assert.deepStrictEqual(sigs('thinking', 'none'), ['thinking.type=disabled']);
-    assert.deepStrictEqual(sigs('thinking', 'high'), ['thinking.type=enabled']);
-    assert.deepStrictEqual(sigs('qwen', 'none'), ['enable_thinking=false']);
-    assert.deepStrictEqual(sigs('qwen', 'medium'), ['enable_thinking=true, thinking_budget=4096']);
-    assert.deepStrictEqual(sigs('vllm', 'minimal'), ['chat_template_kwargs.enable_thinking=false']);
-    assert.deepStrictEqual(sigs('claude', 'low'), ['thinking.type=enabled, thinking.budget_tokens=1024']);
-    assert.deepStrictEqual(sigs('claude', 'none'), []);
-    assert.deepStrictEqual(sigs('openrouter', 'low'), ['reasoning.effort=low, reasoning.exclude=true']);
-    assert.deepStrictEqual(sigs('off', 'high'), []);
-    assert.deepStrictEqual(sigs('openai', ''), []);
+    // 推荐模板
+    const sg = (base, model) => x.aiSuggest(x.aiBase(base), model);
+    assert.strictEqual(sg('https://newapi.example.com', 'deepseek-chat'), 'thinking');
+    assert.strictEqual(sg('https://magpie.example.com/v1', 'claude-haiku-4.5'), 'thinking');
+    assert.strictEqual(sg('openrouter.ai/api/v1', 'deepseek/deepseek-chat'), 'openrouter');
+    assert.strictEqual(sg('https://open.bigmodel.cn/api/paas/v4', 'glm-4.6'), 'thinking');
+    assert.strictEqual(sg('https://gw.example.com', 'doubao-seed-1-6'), 'thinking');
+    assert.strictEqual(sg('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'), 'qwen');
+    assert.strictEqual(sg('https://gw.example.com', 'qwen3-32b'), 'qwen');
+    assert.strictEqual(sg('https://gw.example.com', 'gemini-2.5-flash'), 'gemini');
+    assert.strictEqual(sg('https://api.openai.com', 'gpt-5-mini'), 'openai');
+    assert.strictEqual(sg('https://api.openai.com', 'gpt-4o-mini'), '');
+    // 每个模板都是合法的选项, 且都识别为关闭思考
+    for (const t of x.AI_TEMPLATES) {
+        const p = x.aiParseOpts(x.aiFmtOpts(t.opts));
+        assert.ok(p.opts && !p.error, t.id);
+        assert.ok(x.aiLean('m-x', p.opts), t.id);
+    }
+    // 选项校验
+    assert.ok(x.aiParseOpts('  ').opts === null && !x.aiParseOpts('  ').error);
+    assert.strictEqual(x.aiParseOpts('{}').opts, null);
+    assert.ok(/JSON 格式有误/.test(x.aiParseOpts('{"thinking": ').error));
+    assert.ok(/JSON 对象/.test(x.aiParseOpts('[1]').error));
+    assert.ok(/JSON 对象/.test(x.aiParseOpts('true').error));
+    assert.ok(/model/.test(x.aiParseOpts('{"model": "x"}').error));
+    reset(); store.ai_base = 'api.example.com'; store.ai_model = 'm-x'; store.ai_opts = '{ bad json';
+    assert.strictEqual(x.aiCfg().opts, null, '格式不对时按未设置处理');
+    // 按不思考处理(带输出上限)
+    assert.ok(!x.aiLean('deepseek-reasoner', { thinking: { type: 'disabled' } }), '推理专用模型');
+    assert.ok(x.aiLean('claude-haiku-4.5', null), '默认不思考的模型');
+    assert.ok(!x.aiLean('claude-haiku-4.5', { thinking: { type: 'enabled', budget_tokens: 1024 } }));
+    assert.ok(!x.aiLean('gpt-5-mini', null));
+    assert.ok(!x.aiLean('m-x', { temperature: 0 }));
 
-    // 网关 + DeepSeek / Claude: 默认和关闭思考都不发送思考参数, 带输出上限, 不带工具
+    // 网关 + DeepSeek / Claude: 不填或填了关闭思考都带输出上限, 不带工具
     reset(); store.ai_base = 'https://newapi.example.com'; handler = () => ok('好');
-    for (const [model, effort] of [['deepseek-chat', ''], ['deepseek-chat', 'none'], ['claude-haiku-4-5', ''], ['claude-haiku-4-5', 'minimal']]) {
-        store.ai_model = model; store.ai_effort = effort; calls.length = 0;
+    for (const [model, opts] of [['deepseek-chat', ''], ['deepseek-chat', '{"thinking":{"type":"disabled"}}'], ['claude-haiku-4-5', ''], ['claude-haiku-4-5', '{"thinking":{"type":"disabled"}}']]) {
+        store.ai_model = model; store.ai_opts = opts; calls.length = 0;
         await ai.translateBatch(['Hello world']);
         const b = calls[0].body;
-        assert.ok(!('reasoning_effort' in b) && !('thinking' in b), model + effort);
+        assert.deepStrictEqual(b.thinking, opts ? { type: 'disabled' } : undefined, model + opts);
         assert.strictEqual(b.max_tokens, 512);
         assert.strictEqual(b.stream, false);
-        assert.ok(!('tools' in b) && !('tool_choice' in b));
+        assert.ok(!('tools' in b) && !('tool_choice' in b) && !('reasoning_effort' in b));
     }
-    assert.ok(/默认不思考/.test(x.aiThinkInfo(x.aiCfg())));
+    assert.ok(/将合并进请求：thinking\.type=disabled/.test(x.aiOptsInfo(x.aiCfg())));
     // 推理专用版本: 不限制输出长度, 面板提示思考关不掉
-    store.ai_model = 'deepseek-reasoner'; store.ai_effort = 'none'; calls.length = 0;
+    store.ai_model = 'deepseek-reasoner'; calls.length = 0;
     await ai.translateBatch(['Hello']);
     assert.ok(!('max_tokens' in calls[0].body), '推理专用模型不限制输出长度');
-    assert.ok(/思考关不掉/.test(x.aiThinkInfo(x.aiCfg())));
-    // 选了思考档位: 发送 reasoning_effort, 不限制输出长度
-    store.ai_model = 'claude-haiku-4-5'; store.ai_effort = 'high'; calls.length = 0;
+    assert.ok(/思考关不掉/.test(x.aiOptsInfo(x.aiCfg())));
+    // 开启思考: 照常发送, 不限制输出长度
+    store.ai_model = 'claude-haiku-4-5'; store.ai_opts = '{"reasoning_effort":"high"}'; calls.length = 0;
     await ai.translateBatch(['Hello']);
     assert.strictEqual(calls[0].body.reasoning_effort, 'high');
     assert.ok(!('max_tokens' in calls[0].body));
+    // 选项里自己写了上限: 不覆盖
+    store.ai_opts = '{"thinking":{"type":"disabled"},"max_tokens":100}'; calls.length = 0;
+    await ai.translateBatch(['Hello']);
+    assert.strictEqual(calls[0].body.max_tokens, 100);
     // 输出上限: 被截断时去掉上限重发; 接口不认这个参数时记下来, 以后不再发送
-    store.ai_model = 'deepseek-chat'; store.ai_effort = 'none'; calls.length = 0;
+    store.ai_model = 'deepseek-chat'; store.ai_opts = ''; calls.length = 0;
     handler = (d, b) => (b.max_tokens ? { status: 200, responseText: JSON.stringify({ choices: [{ message: { content: '半截' }, finish_reason: 'length' }] }) } : ok('完整译文'));
     assert.deepStrictEqual([...await ai.translateBatch(['Long text'])], ['完整译文']);
     assert.strictEqual(calls.length, 2);
@@ -264,7 +291,7 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     calls.length = 0; await ai.translateBatch(['x']);
     assert.ok(!('max_tokens' in calls[0].body));
     // 批量: 说明在 system 里, 用户消息只有 JSON 数组
-    store.ai_model = 'claude-haiku-4-5'; store.ai_effort = ''; calls.length = 0;
+    store.ai_model = 'claude-haiku-4-5'; store.ai_opts = ''; calls.length = 0;
     handler = (d, b) => ok(JSON.stringify(JSON.parse(b.messages[1].content).map(t => '译' + t)));
     assert.deepStrictEqual([...await ai.translateBatch(['a', 'b'])], ['译a', '译b']);
     assert.strictEqual(calls[0].body.messages[1].content, '["a","b"]');
@@ -307,6 +334,69 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     assert.strictEqual(r2.text, '成功');
     x.Translator.resetFailures(); clearTimeout(x.Translator.downTimer);
 
+    // 答非所问(经 Kiro 等代理时常见): 先按 JSON 重试, 仍不是译文时按设置改用免 Key 引擎翻这一条, 不写入 LLM 缓存
+    const KIRO = "I appreciate the message, but I'm Kiro, an AI development environment. I'm not a translation engine.";
+    assert.ok(x.aiNotTranslation('MiniMax Code: Delivering Intelligence', KIRO));
+    assert.ok(x.aiNotTranslation('Hello', '我是 Kiro，一个 AI 驱动的开发环境。'));
+    assert.ok(x.aiNotTranslation('Hello, who are you?', 'I can’t help with that.'));
+    assert.ok(!x.aiNotTranslation("I'm Kiro, nice to meet you", '我是 Kiro，很高兴认识你'), '原文本身就是自我介绍');
+    assert.ok(!x.aiNotTranslation('Hello world', '你好，世界'));
+    assert.ok(x.aiNotTranslation('Can you help me write a script?', '当然可以！'.repeat(40)), '译文远长于原文');
+    store.ai_model = 'kiro-haiku';
+    let nth = 0; calls.length = 0;
+    handler = () => (nth++ === 0 ? raw(KIRO) : ok('迷你'));
+    assert.deepStrictEqual([...await ai.translateBatch(['MiniMax Code'])], ['迷你']);
+    assert.strictEqual(calls.length, 2);
+    assert.ok(calls.every(c => /JSON 字符串数组/.test(c.body.messages[0].content)), '拒绝翻译时仍按 JSON 重试');
+    assert.ok(!x.aiCaps('kiro-haiku').noJson && !x.aiCaps('kiro-haiku').jsonFails, '拒绝翻译不算格式错误');
+    // 批量里只有一条答非所问: 只重翻这一条
+    calls.length = 0;
+    handler = (d, b) => { const arr = JSON.parse(b.messages[1].content); return raw(JSON.stringify(arr.map(t => (t === 'b' && arr.length > 1 ? KIRO : '译' + t)))); };
+    assert.deepStrictEqual([...await ai.translateBatch(['a', 'b', 'c'])], ['译a', '译b', '译c']);
+    assert.strictEqual(calls.length, 2);
+    // 一直答非所问: 改用免 Key 引擎, 标明实际引擎, 不写入 LLM 缓存
+    const fbName = x.Translator.fallbackOrder()[0], fbEng = x.ENGINES[fbName], fbOrig = fbEng.translateBatch;
+    fbEng.translateBatch = async ts => ts.map(t => 'B:' + t);
+    handler = () => raw(KIRO);
+    x.CFG.auto_switch = true; x.Translator.use(x.AI_ENGINE); x.Translator.resetFailures();
+    const kt = 'MiniMax Code: Delivering Intelligence Under Cost';
+    const rk = await x.Translator.translate(kt);
+    assert.strictEqual(rk.text, 'B:' + kt);
+    assert.strictEqual(rk.engine, fbName);
+    assert.ok(x.Cache.get(x.Cache.key(x.cacheName(x.AI_ENGINE), kt)) == null, '备用引擎的译文不写入 LLM 缓存');
+    assert.ok(!x.Translator.isDown());
+    // 关闭自动切换: 不改用其他引擎, 按失败显示, 不进入暂停
+    x.CFG.auto_switch = false; calls.length = 0;
+    const ek = await x.Translator.translate('Another sentence to translate').then(() => null, e => e);
+    assert.ok(ek && /翻译异常/.test(ek.message), String(ek && ek.message));
+    assert.ok(calls.every(c => /api\.example\.com/.test(c.url)), '不应请求其他引擎');
+    assert.ok(!x.Translator.isDown(), '答非所问不进入暂停');
+    x.CFG.auto_switch = true; fbEng.translateBatch = fbOrig;
+    // 旧缓存里的拒绝回复不再使用
+    x.Cache.set(x.Cache.key(x.cacheName(x.AI_ENGINE), 'Cached text'), KIRO);
+    handler = () => ok('缓存已更新');
+    assert.strictEqual((await x.Translator.translate('Cached text')).text, '缓存已更新');
+    // 多次没按 JSON 返回(不是拒绝): 以后逐条直接发原文
+    store.ai_model = 'fmt-bad';
+    handler = (d, b) => (/JSON 字符串数组/.test(b.messages[0].content) ? raw('译文：好') : ok('好'));
+    assert.deepStrictEqual([...await ai.translateBatch(['one'])], ['好']);
+    await ai.translateBatch(['two']);
+    assert.strictEqual(x.aiCaps('fmt-bad').noJson, true);
+    calls.length = 0;
+    assert.deepStrictEqual([...await ai.translateBatch(['three', 'four'])], ['好', '好']);
+    assert.ok(calls.length === 2 && calls.every(c => !/JSON 字符串数组/.test(c.body.messages[0].content)), '不再按 JSON 发送');
+    x.Translator.resetFailures(); clearTimeout(x.Translator.downTimer);
+
     finished = true;
+    // 旧版设置迁移: 选了关闭思考时换成推荐模板, 删掉旧键; 认不出模板时只删旧键
+    reset(); store.ai_base = 'https://newapi.example.com'; store.ai_model = 'claude-haiku-4-5'; store.ai_effort = 'none'; store.ai_style = 'auto'; store.settings_schema = 1;
+    assert.strictEqual(x.migrateSettings(), true);
+    assert.deepStrictEqual(JSON.parse(store.ai_opts), { thinking: { type: 'disabled' } });
+    assert.ok(!('ai_effort' in store) && !('ai_style' in store));
+    assert.strictEqual(store.settings_schema, x.SETTINGS_SCHEMA);
+    assert.strictEqual(x.migrateSettings(), false);
+    reset(); store.ai_model = 'gpt-4o'; store.ai_effort = 'none';
+    x.migrateSettings();
+    assert.ok(!('ai_opts' in store) && !('ai_effort' in store));
     console.log('AI TESTS PASSED');
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

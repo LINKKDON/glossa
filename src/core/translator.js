@@ -51,7 +51,8 @@ const Translator = {
     translateUnit(text, urgent = false) {
         const key = Cache.key(cacheName(this.engineName), text);
         const cached = Cache.get(key);
-        if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
+        // 引擎可以判定旧缓存无效(如 LLM 把拒绝翻译的回复存成了译文): 无效时重新翻译
+        if (cached != null && !(this.engine && this.engine.badCache && this.engine.badCache(text, cached))) return Promise.resolve({ text: cached, engine: this.engineName });
         // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
         if (this.inflight.has(text)) {
             if (urgent) this.promote(text);
@@ -148,6 +149,8 @@ const Translator = {
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
                     if (!value.trim()) { const e = new TranslateError('翻译异常'); e.engine = name; return item.reject(e); } // 空结果按失败显示, 「重试失败项」能找到它
+                    const via = results.via && results.via[i];
+                    if (via) return item.resolve({ text: value, engine: via }); // 这一条改用了其他引擎: 不记入当前引擎的缓存, 下次仍先用当前引擎
                     Cache.set(Cache.key(cname, item.text), value);
                     item.resolve({ text: value, engine: name });
                 });
@@ -240,7 +243,7 @@ function markFatalForKeyed(engine, err) {
         err.fatal = true;
         if (!err.keyHinted) {
             err.keyHinted = true;
-            err.message += err.status === 404 ? '，请检查接口地址与模型名' : err.status === 400 ? '，可检查模型名与思考程度' : '，请检查 API Key 与额度';
+            err.message += err.status === 404 ? '，请检查接口地址与模型名' : err.status === 400 ? '，可检查模型名与提供商选项' : '，请检查 API Key 与额度';
         }
     }
     return err;
@@ -251,6 +254,7 @@ async function translateWith(engine, texts) {
     const pieces = texts.map(t => splitText(t, engine.maxChars || 1000));
     const flat = pieces.flat();
     let out = [];
+    const via = []; // 引擎对某几条改用了其他引擎时(translateBatch 结果带 via), 按原文记下实际引擎
     if (engine.translateBatch) {
         for (let i = 0; i < flat.length;) {
             let j = i, chars = 0;
@@ -258,17 +262,24 @@ async function translateWith(engine, texts) {
                 chars += flat[j].length;
                 j++;
             }
-            out.push(...await engine.translateBatch(flat.slice(i, j)));
+            const r = await engine.translateBatch(flat.slice(i, j));
+            out.push(...r);
+            for (let q = 0; q < r.length; q++) via.push((r.via && r.via[q]) || null);
             i = j;
         }
     } else {
         out = await Promise.all(flat.map(t => engine.translate(t)));
     }
     let k = 0;
-    return pieces.map(ch => {
+    const by = [];
+    const result = pieces.map((ch, n) => {
         const res = out.slice(k, k + ch.length);
+        const v = [...new Set(via.slice(k, k + ch.length).filter(Boolean))];
+        if (v.length) by[n] = v.join(' + ');
         k += ch.length;
         return ch.length === 1 ? res[0] : joinChunks(ch, res);
     });
+    if (by.length) result.via = by;
+    return result;
 }
 

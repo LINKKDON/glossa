@@ -45,7 +45,8 @@ process.on('exit', code => { if (!finished && code === 0) { console.error('FAIL:
     // 1. 429 + Retry-After: 放回队首、释放名额, 等待后重试成功; 并发减半
     setup();
     let n = 0;
-    handler = () => (++n === 1 ? { status: 429, responseText: '{}', responseHeaders: 'Retry-After: 1\r\n' } : ok('好'));
+    // 单条也按 JSON 数组发送: 按同样格式回复, 免得格式不对再逐条重发
+    handler = (d, body) => (++n === 1 ? { status: 429, responseText: '{}', responseHeaders: 'Retry-After: 1\r\n' } : ok(/JSON 字符串数组/.test(body.messages[0].content) ? '["好"]' : '好'));
     const t0 = Date.now();
     const r1 = await T.translate('Rate limited text');
     assert.strictEqual(r1.text, '好');

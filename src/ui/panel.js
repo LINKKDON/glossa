@@ -55,7 +55,7 @@ function initPanel() {
         return s;
     };
     const keyHint = name => (name === AI_ENGINE && !ENGINES[AI_ENGINE].ready() ? 'LLM 翻译需要先在「全局设置 → LLM 翻译」填写接口地址并选择模型' : '');
-    // LLM 翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型后自动测试连接, 并检测能否调节思考程度
+    // LLM 翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型或改了提供商选项后自动测试连接
     const renderAi = onChange => {
         const st = h('div', { className: 'sub ai-st' });
         const setSt = (text, bad = false) => { st.textContent = text; st.style.color = bad ? 'var(--bad)' : ''; };
@@ -68,9 +68,11 @@ function initPanel() {
         const menu = h('div', { className: 'ai-menu' });
         menu.addEventListener('mousedown', e => e.preventDefault()); // 点列表任何位置(含空白处、滚动条)输入框都不失焦
         const combo = h('div', { className: 'combo' }, model, menu);
-        const effort = h('select', {}, AI_EFFORTS.map(([v, label]) => h('option', { value: v, textContent: label })));
-        const style = h('select', {}, AI_STYLES.map(([v, label]) => h('option', { value: v, textContent: label })));
-        const effortSub = h('div', { className: 'sub' });
+        // 提供商选项: JSON 原样合并进请求体; 点模板直接填入, 按接口地址和模型名推荐的模板高亮
+        const opts = h('textarea', { className: 'inp code', rows: 5, spellcheck: false, placeholder: '{\n  "thinking": { "type": "disabled" }\n}' });
+        const optsSub = h('div', { className: 'sub' });
+        const tplBtns = AI_TEMPLATES.map(t => h('button', { type: 'button', className: 'sbtn', textContent: t.name, title: aiFmtOpts(t.opts), onclick: () => setOpts(aiFmtOpts(t.opts)) }));
+        const tpls = h('div', { className: 'line tpl' }, h('span', { className: 'sub', textContent: '模板' }), tplBtns, h('button', { type: 'button', className: 'sbtn', textContent: '清空', onclick: () => setOpts('') }));
         const warn = h('div', { className: 'hint' });
         // 本机/内网: localhost、单标签主机名、.local、IPv4 私有网段、IPv6 回环/ULA/链路本地
         const isLocalHost = hn => /^localhost$|^[^.:]+$|\.local$/i.test(hn)
@@ -139,13 +141,15 @@ function initPanel() {
             menu.classList.add('on');
             markAct();
         };
-        const fillEffort = () => {
+        // sync: 用已保存的值刷新输入框(正在编辑时不刷新); 平时只校验, 格式不对时下方显示原因
+        const fillOpts = (sync = false) => {
             const c = aiCfg();
-            const caps = c.model ? aiCaps(c.model) : {};
-            effort.value = c.effort;
-            style.value = c.style;
-            effort.disabled = caps.src === 'meta' && caps.effort === false;
-            effortSub.textContent = aiThinkInfo(c);
+            if (sync && opts.getRootNode().activeElement !== opts) opts.value = gmStr('ai_opts');
+            const rec = aiSuggest(c.base, c.model);
+            tplBtns.forEach((b, i) => b.classList.toggle('rec', AI_TEMPLATES[i].id === rec));
+            const err = aiParseOpts(opts.value).error;
+            optsSub.textContent = err || aiOptsInfo(c);
+            optsSub.style.color = err || (c.opts && !aiSendOpts(c)) ? 'var(--bad)' : '';
         };
         const fetchModels = async (quiet = false) => {
             if (busy) { qFetch = true; return; }
@@ -158,7 +162,7 @@ function initPanel() {
                 if (aiCfg().base !== c.base) return; // 获取期间地址又改了: 丢弃旧地址的结果
                 Store.set('ai_models', list);
                 fillModels();
-                fillEffort();
+                fillOpts();
                 setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可直接在模型框里输入模型名后按回车', !list.length);
             } catch (err) {
                 setSt('获取模型失败：' + errText(err) + '。可直接在模型框里输入模型名后按回车', true);
@@ -173,9 +177,10 @@ function initPanel() {
             try {
                 const r = await aiProbe(c);
                 if (aiCfg().model !== c.model || aiCfg().base !== c.base) return; // 测试期间换了模型或地址: 丢弃旧结果
-                fillEffort();
+                fillOpts();
                 const thinking = r.think ? `模型仍在思考（${r.think}）` : '未思考';
-                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · ${thinking}${r.sent ? ' · 已发送 ' + r.sent : ''} · 测试译文：${r.text.slice(0, 30)}`, !!(r.think && (c.effort === 'none' || c.effort === 'minimal')));
+                const sent = r.rejected ? ' · 接口不接受提供商选项，已不带选项重发' : r.sent ? ' · 已发送 ' + r.sent : '';
+                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · ${thinking}${sent} · 测试译文：${r.text.slice(0, 30)}`, !!r.rejected || !!(r.think && aiThinkOpts(c.opts).off));
             } catch (err) {
                 setSt('测试失败：' + errText(err), true);
             } finally { done(); }
@@ -197,7 +202,7 @@ function initPanel() {
             v = String(v || '').trim();
             if (v === aiCfg().model) return;
             Store.put('ai_model', v);
-            fillEffort();
+            fillOpts();
             changed();
             if (v) probe();
         };
@@ -222,26 +227,28 @@ function initPanel() {
         });
         // Esc: 正在搜索模型时只收起列表, 不关闭面板
         popHook = () => (model.getRootNode().activeElement === model ? (model.blur(), true) : false);
-        effort.addEventListener('change', () => {
-            Store.put('ai_effort', effort.value);
-            fillEffort();
-            applied();
-        });
-        style.addEventListener('change', () => {
-            Store.put('ai_style', style.value);
-            fillEffort();
-            applied();
-        });
+        // 失焦或点模板时保存; 格式不对不保存(输入的内容保留, 下方显示原因)
+        const saveOpts = () => {
+            const v = opts.value.trim();
+            fillOpts();
+            if (aiParseOpts(v).error || v === gmStr('ai_opts').trim()) return;
+            Store.put('ai_opts', v);
+            fillOpts();
+            changed();
+            if (aiCfg().model) probe();
+        };
+        const setOpts = v => { opts.value = v; saveOpts(); };
+        opts.addEventListener('input', () => fillOpts());
+        opts.addEventListener('change', saveOpts);
         fillModels();
-        fillEffort();
+        fillOpts(true);
         updWarn();
         if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama，以及 new-api 等网关');
         return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'LLM 翻译' }),
             field('接口地址', base),
             field('API Key', key), warn,
             field('模型', h('div', { className: 'line' }, combo, fetchBtn)),
-            field('思考参数写法', style),
-            field('思考程度', h('div', {}, effort, effortSub)),
+            field('提供商选项', h('div', {}, opts, tpls, optsSub)),
             h('div', { className: 'line ai-foot' }, st, testBtn));
     };
 

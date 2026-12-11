@@ -68,6 +68,11 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .ai .sub{margin-top:3px}
 .ai-foot{padding:8px 0 2px}
 .ai-st{flex:1;min-width:0;word-break:break-all}
+.inp.code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.5;resize:vertical;min-height:64px;white-space:pre;overflow:auto;tab-size:2}
+.tpl{flex-wrap:wrap;gap:6px;margin-top:6px}
+.tpl .sbtn{padding:2px 8px}
+.tpl .sbtn.rec{border-color:var(--accent);color:var(--accent)}
+.tpl .sbtn.rec::after{content:" · 推荐"}
 .combo{position:relative;flex:1;min-width:0}
 .ai-menu{display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:3;max-height:232px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.18);padding:4px}
 .ai-menu.on{display:block}
